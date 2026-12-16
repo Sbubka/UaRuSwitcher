@@ -1,10 +1,19 @@
 import Carbon
 import Foundation
 
+/// Направление конверсии: из какой раскладки в какую (ID источников ввода).
+struct LayoutPair: Equatable, Sendable {
+    let sourceID: String
+    let targetID: String
+}
+
+/// Письменность раскладки — по языку, а не по символам.
+enum LayoutScript: Equatable, Sendable { case latin, cyrillic, other }
+
 /// Управление раскладками через TIS API
 enum LayoutSwitcher {
     /// Кэш списка раскладок: авто-путь дёргает TISCreateInputSourceList по 3–4 раза на
-    /// каждый пробел (convertKeys → currentAndOppositeLanguage → switchToOpposite), а
+    /// каждый пробел (круг раскладок, языки, переключение), а
     /// список меняется только при добавлении/удалении раскладки в системе. Инвалидация —
     /// по распределённому уведомлению TIS (см. installObserverIfNeeded).
     nonisolated(unsafe) private static var cachedLayouts: [TISInputSource]?
@@ -45,20 +54,80 @@ enum LayoutSwitcher {
         return languageCode(source)
     }
 
-    /// Переключает на противоположную раскладку (из настроенной пары)
-    static func switchToOpposite() {
-        let current = currentLayoutID()
+    // MARK: - Круг раскладок
+
+    /// Значение layout3ID «третьей раскладки нет».
+    static let noLayout = "none"
+
+    /// Раскладки, с которыми работает программа, в порядке круга: 1 → 2 → 3. Только те, что
+    /// включены в системе.
+    static func ring() -> [String] {
         let settings = SettingsManager.shared
         let sources = installedLayouts()
-
         let id1 = settings.layout1ID.isEmpty ? autoDetectID1(from: sources) : settings.layout1ID
         let id2 = settings.layout2ID.isEmpty ? autoDetectID2(from: sources) : settings.layout2ID
+        let id3 = settings.layout3ID.isEmpty ? autoDetectID3(from: sources, id1: id1, id2: id2) : settings.layout3ID
+        let installed = Set(sources.map(sourceID))
+        var out: [String] = []
+        for id in [id1, id2, id3] where installed.contains(id) && !out.contains(id) { out.append(id) }
+        return out
+    }
 
-        let targetID = (current == id1) ? id2 : id1
+    /// Языки круга (двухбуквенные коды).
+    static func ringLanguages() -> [String] { ring().compactMap(language(of:)) }
 
-        if let target = sources.first(where: { sourceID($0) == targetID }) {
-            select(target)
+    /// Двухбуквенный код языка раскладки по её ID.
+    static func language(of id: String) -> String? {
+        source(id).flatMap(languageCode).map { String($0.lowercased().prefix(2)) }
+    }
+
+    static func source(_ id: String) -> TISInputSource? {
+        installedLayouts().first { sourceID($0) == id }
+    }
+
+    static func script(of id: String) -> LayoutScript {
+        guard let lang = language(of: id) else { return .other }
+        return SmartConvert.isCyrillicLang(lang) ? .cyrillic : (SmartConvert.isLatinLang(lang) ? .latin : .other)
+    }
+
+    /// Недавно использованные раскладки, свежие первыми: когда слово подходит и русскому, и
+    /// украинскому, берём язык, на котором писали последним.
+    nonisolated(unsafe) private static var recent: [String] = []
+
+    static func noteUsed(_ id: String) {
+        guard !id.isEmpty, recent.first != id else { return }
+        recent.removeAll { $0 == id }
+        recent.insert(id, at: 0)
+    }
+
+    /// Куда можно конвертировать из раскладки id, лучшие первыми: сначала другая
+    /// письменность (en → ru/uk, а не ru → uk), внутри — недавние, потом порядок круга.
+    static func targets(from id: String) -> [String] {
+        orderTargets(from: id, ring: ring(), recent: recent, script: script(of:))
+    }
+
+    static func orderTargets(from id: String, ring: [String], recent: [String],
+                             script: (String) -> LayoutScript) -> [String] {
+        guard ring.contains(id) else { return ring }   // чужая раскладка — просто по кругу с первой
+        let own = script(id)
+        func rank(_ t: String) -> (Int, Int, Int) {
+            (script(t) == own ? 1 : 0, recent.firstIndex(of: t) ?? Int.max, ring.firstIndex(of: t) ?? Int.max)
         }
+        return ring.filter { $0 != id }.sorted { rank($0) < rank($1) }
+    }
+
+    /// Текущая раскладка → target; без target — самая подходящая (targets).
+    static func currentPair(to target: String? = nil) -> LayoutPair? {
+        let current = currentLayoutID()
+        guard !current.isEmpty, let t = target ?? targets(from: current).first else { return nil }
+        return LayoutPair(sourceID: current, targetID: t)
+    }
+
+    /// Следующая раскладка круга: 1 → 2 → 3 → 1.
+    static func nextInRing(after id: String) -> String? {
+        let r = ring()
+        guard let i = r.firstIndex(of: id) else { return r.first }
+        return r[(i + 1) % r.count]
     }
 
     /// Переключает на конкретную раскладку по точному ID
@@ -185,21 +254,15 @@ enum LayoutSwitcher {
         return String(utf16CodeUnits: chars, count: len)
     }
 
-    /// Коды языков текущей и противоположной раскладок (для авто-детекта раскладки).
-    static func currentAndOppositeLanguage() -> (current: String, opposite: String)? {
-        let settings = SettingsManager.shared
-        let sources = installedLayouts()
-        let currentID = currentLayoutID()
-        let id1 = settings.layout1ID.isEmpty ? autoDetectID1(from: sources) : settings.layout1ID
-        let id2 = settings.layout2ID.isEmpty ? autoDetectID2(from: sources) : settings.layout2ID
-        let targetID = (currentID == id1) ? id2 : id1
-        guard let cur = sources.first(where: { sourceID($0) == currentID }),
-              let tgt = sources.first(where: { sourceID($0) == targetID }),
-              let curLang = languageCode(cur), let tgtLang = languageCode(tgt) else {
-            return nil
-        }
-        return (curLang, tgtLang)
+    /// Коды языков раскладок пары (для авто-детекта раскладки).
+    static func languages(of pair: LayoutPair) -> (current: String, opposite: String)? {
+        guard let s = source(pair.sourceID), let t = source(pair.targetID),
+              let a = languageCode(s), let b = languageCode(t) else { return nil }
+        return (a, b)
     }
+
+    /// Есть ли в круге иврит: стрелочная селекция и правки текста с ним не работают.
+    static func ringHasHebrew() -> Bool { ringLanguages().contains { LayoutDetector.isHebrew($0) } }
 
     /// Имя раскладки 1 или 2 из пары (как в системе: «ABC», «Русская»), nil если не найдена.
     static func pairLayoutName(_ n: Int) -> String? {
@@ -251,5 +314,16 @@ enum LayoutSwitcher {
             }
         }
         return ""
+    }
+
+    /// Авто-определение третьей раскладки: первая, чей язык не занят раскладками 1 и 2.
+    /// Методы ввода без таблицы клавиш (пиньинь) не берём: конвертировать по ним нечего.
+    static func autoDetectID3(from sources: [TISInputSource], id1: String, id2: String) -> String {
+        func lang(_ s: TISInputSource) -> String? { languageCode(s).map { String($0.lowercased().prefix(2)) } }
+        let taken = Set(sources.filter { [id1, id2].contains(sourceID($0)) }.compactMap(lang))
+        return sources.first { s in
+            guard let l = lang(s), !taken.contains(l) else { return false }
+            return TISGetInputSourceProperty(s, kTISPropertyUnicodeKeyLayoutData) != nil
+        }.map(sourceID) ?? ""
     }
 }

@@ -44,6 +44,10 @@ enum L10n {
     static var settingsConvertWholeLineHint: String { s("settings.convertWholeLine.hint") }
     static var settingsLayout1: String { s("settings.layout1") }
     static var settingsLayout2: String { s("settings.layout2") }
+    static var settingsLayout3: String { s("settings.layout3") }
+    static var settingsLayoutNone: String { s("settings.layoutNone") }
+    static var settingsRespectManual: String { s("settings.respectManual") }
+    static var settingsRespectManualHint: String { s("settings.respectManual.hint") }
     static var settingsAutoDetect: String { s("settings.autoDetect") }
     static var settingsVersion: String { s("settings.version") }
     static var settingsDonate: String { s("settings.donate") }
@@ -102,6 +106,7 @@ enum L10n {
     static var settingsTriggerRightOnly: String { s("settings.triggerRightOnly") }
     static var settingsTriggerDoubleTap: String { s("settings.triggerDoubleTap") }
     static var settingsTriggerHint: String { s("settings.triggerHint") }
+    static var settingsTriggerHomeHint: String { s("settings.triggerHome.hint") }
     static var menuAutoConvert: String { s("menu.autoConvert") }
     static var menuKeySound: String { s("menu.keySound") }
     static var menuRemoteDesktop: String { s("menu.remoteDesktop") }
@@ -271,6 +276,7 @@ enum L10n {
             "settings.triggerRightOnly": "Right key only",
             "settings.triggerDoubleTap": "Double tap",
             "settings.triggerHint": "Tap the chosen key by itself, without other keys.",
+            "settings.triggerHome.hint": "If you choose Home, it stops moving the cursor, also when pressed as Fn+←. With ⌘, ⌥, ⌃ or ⇧ it works as usual.",
             "menu.autoConvert": "Automatic conversion (beta)",
             "menu.keySound": "Layout sound (beta)",
             "menu.caretFlag": "Flag at cursor (beta)",
@@ -326,6 +332,10 @@ enum L10n {
             "settings.smartConversion.hint": "Fixes only the mis-typed words in a selection and keeps text that is already correct (e.g. «iPhone стоит»). Off: the whole selection is flipped one way by the current layout.",
             "settings.layout1": "Layout 1:",
             "settings.layout2": "Layout 2:",
+            "settings.layout3": "Layout 3:",
+            "settings.layoutNone": "Not used",
+            "settings.respectManual": "Keep the layout I switched to myself",
+            "settings.respectManual.hint": "After you switch the layout by hand, words are not converted until you go to another app.",
             "settings.autoDetect": "Auto-detect",
             "settings.version": "Lightweight alternative to PuntoSwitcher",
             "settings.donate": "Support Development ❤️",
@@ -439,6 +449,7 @@ enum L10n {
             "settings.triggerRightOnly": "Только правая клавиша",
             "settings.triggerDoubleTap": "Двойной тап",
             "settings.triggerHint": "Нажимайте выбранную клавишу отдельно, без других клавиш.",
+            "settings.triggerHome.hint": "Если выбрать Home, она перестанет перемещать курсор, в том числе как Fn+←. С ⌘, ⌥, ⌃ или ⇧ она работает как обычно.",
             "menu.autoConvert": "Автоматическая конвертация (бета)",
             "menu.keySound": "Звук раскладки (бета)",
             "menu.caretFlag": "Флаг у курсора (бета)",
@@ -494,6 +505,10 @@ enum L10n {
             "settings.smartConversion.hint": "Исправляет в выделении только слова не в той раскладке, а верный текст оставляет (напр. «iPhone стоит»). Выключено: всё выделение переворачивается в одну сторону по текущей раскладке.",
             "settings.layout1": "Раскладка 1:",
             "settings.layout2": "Раскладка 2:",
+            "settings.layout3": "Раскладка 3:",
+            "settings.layoutNone": "Не используется",
+            "settings.respectManual": "Не спорить с ручным выбором раскладки",
+            "settings.respectManual.hint": "После ручного переключения слова не конвертируются, пока вы не перейдёте в другое приложение.",
             "settings.autoDetect": "Автоопределение",
             "settings.version": "Лёгкая альтернатива PuntoSwitcher",
             "settings.donate": "Поддержать разработку ❤️",
@@ -1784,6 +1799,7 @@ enum L10n {
             "settings.triggerRightOnly": "Лише права клавіша",
             "settings.triggerDoubleTap": "Подвійний тап",
             "settings.triggerHint": "Натискайте вибрану клавішу окремо, без інших клавіш.",
+            "settings.triggerHome.hint": "Якщо вибрати Home, вона перестане переміщувати курсор, зокрема як Fn+←. З ⌘, ⌥, ⌃ або ⇧ вона працює як зазвичай.",
             "menu.autoConvert": "Автоматична конверсія (бета)",
             "menu.keySound": "Звук розкладки (бета)",
             "menu.caretFlag": "Прапор біля курсора (бета)",
@@ -1840,6 +1856,10 @@ enum L10n {
             "settings.smartConversion.hint": "Виправляє у виділенні лише слова не в тій розкладці, а правильний текст лишає (напр. «iPhone стоит»). Вимкнено: усе виділення перевертається в один бік за поточною розкладкою.",
             "settings.layout1": "Розкладка 1:",
             "settings.layout2": "Розкладка 2:",
+            "settings.layout3": "Розкладка 3:",
+            "settings.layoutNone": "Не використовується",
+            "settings.respectManual": "Не сперечатися з ручним вибором розкладки",
+            "settings.respectManual.hint": "Після ручного перемикання слова не конвертуються, доки ви не перейдете в інший застосунок.",
             "settings.autoDetect": "Автовизначення",
             "settings.version": "Легка альтернатива PuntoSwitcher",
             "settings.donate": "Підтримати розробку ❤️",

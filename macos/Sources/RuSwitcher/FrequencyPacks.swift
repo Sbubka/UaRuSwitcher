@@ -163,7 +163,7 @@ enum FrequencyPacks {
         let settings = SettingsManager.shared
         settings.frequencyPacks = true
         do {
-            let entries = try await sync(languages: LayoutSwitcher.pairLanguages())
+            let entries = try await sync(languages: LayoutSwitcher.ringLanguages())
             settings.frequencyPacksChecked = Date()
             return .installed(entries)
         } catch SyncError.noPacks {
@@ -192,7 +192,7 @@ enum FrequencyPacks {
         guard settings.frequencyPacks else { return }
         if let last = settings.frequencyPacksChecked, Date().timeIntervalSince(last) < 7 * 86400 { return }
         do {
-            _ = try await sync(languages: LayoutSwitcher.pairLanguages())
+            _ = try await sync(languages: LayoutSwitcher.ringLanguages())
             settings.frequencyPacksChecked = Date()
         } catch SyncError.noPacks {
             settings.frequencyPacksChecked = Date()   // для этой пары паков нет — не спрашиваем каждые 6 часов
@@ -214,7 +214,7 @@ enum FrequencyPacks {
 
     /// raw DEFLATE с потолком на размер результата: NSData.decompressed потолка не имеет,
     /// а 8 МБ сжатых нулей разворачиваются в гигабайты.
-    nonisolated private static func inflate(_ blob: Data, limit: Int) -> Data? {
+    nonisolated static func inflate(_ blob: Data, limit: Int) -> Data? {
         let stream = UnsafeMutablePointer<compression_stream>.allocate(capacity: 1)
         defer { stream.deallocate() }
         guard compression_stream_init(stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else { return nil }

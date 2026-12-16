@@ -11,9 +11,11 @@ final class SettingsWindowController {
     private var debugLogCheckbox: NSButton?
     private var caretFlagCheckbox: NSButton?
     private var autoConvertCheckbox: NSButton?      // #4: синк тумблера меню → окно настроек
+    private var wordEndSpaceCheckbox: NSButton?      // #4: синк тумблера меню → окно настроек
     private var remoteDesktopCheckbox: NSButton?    // #5: то же (опционален — за фичефлагом)
     private var layout1Popup: NSPopUpButton?
     private var layout2Popup: NSPopUpButton?
+    private var layout3Popup: NSPopUpButton?
     private var languagePopup: NSPopUpButton?
     private var hotkeyPopups: [HotkeySlot: NSPopUpButton] = [:]
     private var hotkeySidePopups: [HotkeySlot: NSPopUpButton] = [:]
@@ -94,6 +96,7 @@ final class SettingsWindowController {
     /// #4/#5: синхронизировать чекбоксы с переключением из меню-бара.
     func updateAutoConvertState(_ enabled: Bool) {
         autoConvertCheckbox?.state = enabled ? .on : .off
+        wordEndSpaceCheckbox?.state = SettingsManager.shared.wordEndOnSpace ? .on : .off
     }
     func updateRemoteDesktopState(_ enabled: Bool) {
         remoteDesktopCheckbox?.state = enabled ? .on : .off
@@ -364,6 +367,19 @@ final class SettingsWindowController {
         popup2.action = #selector(layout2Changed)
         view.addSubview(popup2)
         layout2Popup = popup2
+        y -= 35
+
+        // Раскладка 3
+        let label3 = NSTextField(labelWithString: L10n.settingsLayout3)
+        label3.frame = NSRect(x: 20, y: y, width: 100, height: 22)
+        view.addSubview(label3)
+
+        let popup3 = NSPopUpButton(frame: NSRect(x: 130, y: y - 2, width: 300, height: 26))
+        populateLayoutPopup(popup3, selectedID: SettingsManager.shared.layout3ID, allowsNone: true)
+        popup3.target = self
+        popup3.action = #selector(layout3Changed)
+        view.addSubview(popup3)
+        layout3Popup = popup3
         y -= 50
 
         fitToText(view)
@@ -397,8 +413,8 @@ final class SettingsWindowController {
         let item = NSTabViewItem()
         item.label = L10n.settingsTabHotkeys
 
-        let view = NSView(frame: NSRect(x: 0, y: 0, width: 460, height: 900))
-        var y: CGFloat = 860
+        let view = NSView(frame: NSRect(x: 0, y: 0, width: 460, height: 990))
+        var y: CGFloat = 950
         let groups: [(slot: HotkeySlot, title: String, hint: String?)] = [
             (.trigger, L10n.settingsTrigger, nil),
             (.switchLayout, L10n.settingsSwitchHotkey, nil),
@@ -437,6 +453,14 @@ final class SettingsWindowController {
             hotkeyDoubleChecks[group.slot] = double
             y -= 30
 
+            if group.slot == .trigger {
+                let h = NSTextField(wrappingLabelWithString: L10n.settingsTriggerHomeHint)
+                h.frame = NSRect(x: 40, y: y + 14 - 46, width: 400, height: 46)
+                h.font = .systemFont(ofSize: 11)
+                h.textColor = .secondaryLabelColor
+                view.addSubview(h)
+                y -= 56
+            }
             if let hint = group.hint {
                 // Рамка строго под строкой выше и с зазором до следующей группы: fitToText
                 // объединяет в строку элементы, чьи рамки пересекаются по вертикали.
@@ -525,6 +549,7 @@ final class SettingsWindowController {
                 }
             }
             Self.modifierItems.forEach(add)
+            if slot == .trigger { add(("home", "Home ↖")) }   // обычная клавиша — только для конвертации
             popup.menu?.addItem(.separator())
             Self.comboItems.forEach(add)
             let key = slot == .trigger && current.key.isEmpty ? "option" : current.key
@@ -537,8 +562,8 @@ final class SettingsWindowController {
             let side = hotkeySidePopups[slot]
             side?.selectItem(at: [HotkeySide.any, .left, .right].firstIndex(of: current.hasSides ? current.side : .any) ?? 0)
             side?.isEnabled = !current.key.isEmpty && current.hasSides
-            hotkeyDoubleChecks[slot]?.state = current.doubleTap ? .on : .off
-            hotkeyDoubleChecks[slot]?.isEnabled = !current.key.isEmpty
+            hotkeyDoubleChecks[slot]?.state = current.doubleTap && !current.isHome ? .on : .off
+            hotkeyDoubleChecks[slot]?.isEnabled = !current.key.isEmpty && !current.isHome
         }
     }
 
@@ -613,6 +638,17 @@ final class SettingsWindowController {
         view.addSubview(acHint)
         y -= 38
 
+        let respect = NSButton(checkboxWithTitle: L10n.settingsRespectManual, target: self, action: #selector(respectManualLayoutChanged))
+        respect.frame = NSRect(x: 20, y: y - 22, width: 420, height: 22)
+        respect.state = SettingsManager.shared.respectManualLayout ? .on : .off
+        view.addSubview(respect)
+        y -= 24
+        let respectHint = NSTextField(wrappingLabelWithString: L10n.settingsRespectManualHint)
+        respectHint.frame = NSRect(x: 40, y: y - 32, width: 400, height: 32)
+        respectHint.font = .systemFont(ofSize: 11); respectHint.textColor = .secondaryLabelColor
+        view.addSubview(respectHint)
+        y -= 38
+
         // 3.5.0b: на каких клавишах срабатывает конвейер (автоконверсия, автозамена, правка)
         let s = SettingsManager.shared
         let keysLabel = NSTextField(labelWithString: L10n.settingsWordEndKeys)
@@ -628,6 +664,7 @@ final class SettingsWindowController {
             cb.state = on ? .on : .off
             cb.tag = i
             view.addSubview(cb)
+            if i == 0 { wordEndSpaceCheckbox = cb }
         }
         y -= 24
         let keysHint = NSTextField(wrappingLabelWithString: L10n.settingsWordEndHint)
@@ -1054,10 +1091,14 @@ final class SettingsWindowController {
 
     // MARK: - Layout Popup
 
-    private func populateLayoutPopup(_ popup: NSPopUpButton, selectedID: String) {
+    private func populateLayoutPopup(_ popup: NSPopUpButton, selectedID: String, allowsNone: Bool = false) {
         popup.removeAllItems()
         popup.addItem(withTitle: L10n.settingsAutoDetect)
         popup.menu?.items.last?.representedObject = "" as NSString
+        if allowsNone {
+            popup.addItem(withTitle: L10n.settingsLayoutNone)
+            popup.menu?.items.last?.representedObject = LayoutSwitcher.noLayout as NSString
+        }
 
         let layouts = LayoutSwitcher.installedLayouts()
         for layout in layouts {
@@ -1112,6 +1153,15 @@ final class SettingsWindowController {
         SettingsManager.shared.layout2ID = selectedLayoutID(from: sender)
         DynamicKeyMapping.clearCache()
         refreshLayoutHotkeyTitles()
+    }
+
+    @objc private func layout3Changed(_ sender: NSPopUpButton) {
+        SettingsManager.shared.layout3ID = selectedLayoutID(from: sender)
+        DynamicKeyMapping.clearCache()
+    }
+
+    @objc private func respectManualLayoutChanged(_ sender: NSButton) {
+        SettingsManager.shared.respectManualLayout = sender.state == .on
     }
 
     @objc private func perAppLayoutChanged(_ sender: NSButton) {
@@ -1187,6 +1237,7 @@ final class SettingsWindowController {
     @objc private func autoConvertChanged(_ sender: NSButton) {
         let enabled = sender.state == .on
         SettingsManager.shared.autoConvert = enabled
+        updateAutoConvertState(enabled)   // могла включиться и галочка «Пробел»
         onAutoConvertChanged?(enabled)
     }
 

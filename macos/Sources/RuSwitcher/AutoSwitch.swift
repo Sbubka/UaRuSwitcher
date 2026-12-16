@@ -11,6 +11,7 @@ enum Dict {
 
     @MainActor static func isAvailable(_ lang: String) -> Bool {
         let two = String(lang.prefix(2))
+        if BundledDict.covers(two) { return BundledDict.pack(for: two) != nil }
         return FrequencyPacks.pack(for: two) != nil || languages().contains { String($0.prefix(2)) == two }
     }
 
@@ -26,7 +27,10 @@ enum Dict {
     /// пользователя после запуска. Вызывается отложенно из applicationDidFinishLaunching.
     @MainActor static func warmUp() {
         _ = languages()
-        for lang in LayoutSwitcher.pairLanguages() { _ = FrequencyPacks.pack(for: lang) }   // ~10 мс на пак
+        for lang in LayoutSwitcher.ringLanguages() {   // ~10 мс на пак, встроенный украинский дольше
+            _ = FrequencyPacks.pack(for: lang)
+            _ = BundledDict.pack(for: lang)
+        }
         _ = isValidWord("тест", lang: "ru")
         _ = isValidWord("test", lang: "en")
     }
@@ -60,6 +64,7 @@ enum Dict {
 
     /// true — слово есть в системном словаре языка (орфография корректна).
     @MainActor static func isValidWord(_ word: String, lang: String) -> Bool {
+        if BundledDict.covers(lang) { return BundledDict.contains(word, lang: lang) }
         let range = checker.checkSpelling(of: word, startingAt: 0, language: lang,
                                           wrap: false, inSpellDocumentWithTag: 0, wordCount: nil)
         return range.location == NSNotFound
@@ -78,6 +83,9 @@ enum LayoutDetector {
         // не даёт пинг-понг. Жёсткие гейты (secure/denied-app/never) проверены ДО decide.
         if AutoSwitchPolicy.isAlwaysConvert(converted) { return .switchToConverted }
 
+        // Обе раскладки печатают одно и то же («мова» в русской и украинской) — менять нечего.
+        if typed == converted { return .keep }
+
         // --- мягкие вето (дёшево, до словаря) ---
         // 1 буква — не трогаем никогда (неоднозначность запредельная). 2 буквы —
         // отдельная ветка ниже через частотный список (ShortWords), т.к. на такой длине
@@ -89,7 +97,8 @@ enum LayoutDetector {
         // Хвостовые . , ; : уже отщеплены вызывающим (#15) + walk неоднозначности, поэтому
         // сюда доходит только начальная/срединная пунктуация («`krf»→ёлка, «rf;tncz»→
         // кажется) — там трактовки-как-знак-препинания нет, а «дел.»/«думаю» отсеяны выше.
-        guard typed.allSatisfy({ $0.isLetter }) || converted.allSatisfy({ $0.isLetter }) else {
+        guard typed.allSatisfy({ $0.isLetter }) || converted.allSatisfy({ $0.isLetter })
+                || (BundledDict.covers(otherLang) && isWordShape(converted)) else {   // «п'ять», «комп'ютер»
             return .undecided // цифры/URL/код/почта/эмодзи
         }
         // Под Caps Lock весь текст в ВЕРХНЕМ регистре — это НЕ акроним и НЕ camelCase,
@@ -151,11 +160,11 @@ enum LayoutDetector {
         // Коллизий «частое↔частое» нет (аудит образов раскладки). Пары с языком без списка
         // сюда не попадают → 2-буквенные, как и раньше, не трогаются.
         if typed.count == 2 {
-            guard let othShort = ShortWords.common(oth) else { return .undecided }
+            guard ShortWords.common(oth) != nil else { return .undecided }
             if let curShort = ShortWords.common(cur), curShort.contains(typed.lowercased()) {
                 return .keep   // уже частое слово в текущей раскладке — не трогаем
             }
-            return othShort.contains(converted.lowercased()) ? .switchToConverted : .undecided
+            return ShortWords.isTarget(converted.lowercased(), lang: oth) ? .switchToConverted : .undecided
         }
 
         // Словарь — без учёта регистра (Caps Lock не должен мешать определению слова).
@@ -175,6 +184,9 @@ enum LayoutDetector {
         // различает, поэтому ещё и частотный список коротких слов текущего языка.
         if Dict.isAvailable(cur), let body = wordBody(typed) {
             if Dict.isValidWord(typed.lowercased(), lang: cur) { return .keep }
+            // ru ↔ uk: имя, которого нет в словаре строчными, — не повод менять язык.
+            if SmartConvert.isCyrillicLang(cur), SmartConvert.isCyrillicLang(oth),
+               Dict.isValidWordOrName(typed.lowercased(), lang: cur) { return .keep }
             if body.count == 2, ShortWords.common(cur)?.contains(body.lowercased()) == true { return .keep }
         }
         return .switchToConverted
@@ -223,6 +235,7 @@ enum LayoutDetector {
     /// два и больше («дума.» / «думаю») → неоднозначность, точность важнее полноты;
     /// ни одного → как раньше, ядро без хвоста (решает decide).
     static func resolveTrailing(typed: [Character], converted: [Character], coreLength: Int,
+                                isCommon: ((String) -> Bool)? = nil,
                                 isValid: (String) -> Bool) -> TrailingResolution {
         var letters = 0
         while coreLength + letters < converted.count, converted[coreLength + letters].isLetter { letters += 1 }
@@ -233,7 +246,11 @@ enum LayoutDetector {
             if k < letters, neverInWord.contains(typed[end]) { continue }
             guard end >= 2, isValid(String(converted[..<end]).lowercased()) else { continue }
             plausible.append(k)
-            if plausible.count > 1 { return .ambiguous }
+        }
+        if plausible.count > 1 {
+            // Есть частотный список — решает он: «дякую» частое, «дяку» нет.
+            let common = plausible.filter { k in isCommon?(String(converted[..<(coreLength + k)]).lowercased()) == true }
+            return common.count == 1 ? .extend(common[0]) : .ambiguous
         }
         return .extend(plausible.first ?? 0)
     }
@@ -264,6 +281,7 @@ enum LayoutDetector {
             if !isHebrew(otherLang), Dict.isAvailable(otherLang) {
                 let oth = String(otherLang.prefix(2))
                 switch resolveTrailing(typed: t, converted: c, coreLength: coreLength,
+                                       isCommon: BundledDict.covers(oth) ? { BundledDict.isCommon($0, lang: oth) } : nil,
                                        isValid: { Dict.isValidWord($0, lang: oth) }) {
                 case .ambiguous: return .ambiguous
                 case .extend(let k):
@@ -287,6 +305,21 @@ enum LayoutDetector {
         let verdict = decide(typed: String(t[..<coreLength]), converted: String(c[..<coreLength]),
                              currentLang: currentLang, otherLang: otherLang, capsLock: capsLock)
         return verdict == .switchToConverted ? .convert(coreLength: coreLength) : .skip(verdict)
+    }
+
+    /// Раскладка для автоконверсии из нескольких кандидатов (лучшие первыми, см.
+    /// LayoutSwitcher.targets). Слово подошло и русскому, и украинскому («син», «дым»/«дім») —
+    /// берём первого, то есть язык, на котором писали последним; другой — следующим нажатием
+    /// триггера. Неоднозначный хвост у более вероятного языка останавливает поиск.
+    static func pickTarget(_ plans: [AutoPlan]) -> (index: Int, coreLength: Int)? {
+        for (i, plan) in plans.enumerated() {
+            switch plan {
+            case .convert(let core): return (i, core)
+            case .ambiguous: return nil
+            case .skip: continue
+            }
+        }
+        return nil
     }
 
     /// issue #15: отщепляет прилипшую к концу слова пунктуацию ("ghbdtn," → ядро 6 + ",").

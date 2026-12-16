@@ -30,10 +30,11 @@ enum SmartConvert {
     /// Умная по-словная конверсия выделения. Возвращает обычную одностороннюю конверсию, если
     /// пара не латиница+кириллица или словари недоступны.
     @MainActor
-    static func selection(_ text: String) -> String {
-        guard let (latLang, cyrLang) = classifyPair(),
+    static func selection(_ text: String, pair: LayoutPair) -> String {
+        guard let (latLang, cyrLang) = classifyPair(pair),
               Dict.isAvailable(latLang), Dict.isAvailable(cyrLang) else {
-            return DynamicKeyMapping.convert(text)   // не Lat+Cyr пара — обычный путь
+            return sameScript(text, pair: pair)      // ru ↔ uk — тоже по словам
+                ?? DynamicKeyMapping.convert(text, pair: pair)   // прочие пары — обычный путь
         }
         let toks = tokenize(text)
         var results = [String?](repeating: nil, count: toks.count)
@@ -51,7 +52,7 @@ enum SmartConvert {
             }
             let atStart = sentenceStart
             sentenceStart = tok.str.last.map { ".!?…".contains($0) } ?? false
-            switch decideWord(tok.str, sentenceStart: atStart, latLang: latLang, cyrLang: cyrLang) {
+            switch decideWord(tok.str, sentenceStart: atStart, latLang: latLang, cyrLang: cyrLang, pair: pair) {
             case let .keep(why):
                 results[i] = tok.str
                 codes[i] = "\(why)\(tok.str.count)"
@@ -74,7 +75,7 @@ enum SmartConvert {
 
         // Пас 2 — неразрешённые по сигналу.
         for i in pending {
-            let r = signalFlip(toks[i].str, target: target, latLang: latLang, cyrLang: cyrLang)
+            let r = signalFlip(toks[i].str, target: target, latLang: latLang, cyrLang: cyrLang, pair: pair)
             results[i] = r
             codes[i] = (r == toks[i].str ? "u" : "U") + "\(toks[i].str.count)"
         }
@@ -87,7 +88,8 @@ enum SmartConvert {
     /// Решение по слову. .flip несёт письменность РЕЗУЛЬТАТА (сигнал для пасса 2); .unresolved —
     /// кандидат на флип по сигналу соседей (мусор в своём скрипте, но словарём не подтверждён).
     @MainActor
-    private static func decideWord(_ w: String, sentenceStart: Bool, latLang: String, cyrLang: String) -> WordDecision {
+    private static func decideWord(_ w: String, sentenceStart: Bool, latLang: String, cyrLang: String,
+                                   pair: LayoutPair) -> WordDecision {
         let core = letterCore(w)
         let script = dominantScript(core)
         guard core.count >= 1, script == .cyr || script == .lat else { return .keep("o") }
@@ -101,7 +103,7 @@ enum SmartConvert {
         // Акронимы и код — как в LayoutDetector.decide.
         if LayoutDetector.isAllCaps(core) { return .keep("a") }
         if LayoutDetector.looksLikeCodeIdentifier(core),
-           !LayoutDetector.isTwoCapsTypo(core, DynamicKeyMapping.convertBidirectional(core)) { return .keep("a") }
+           !LayoutDetector.isTwoCapsTypo(core, DynamicKeyMapping.convertBidirectional(core, pair: pair)) { return .keep("a") }
 
         let wordLang = (script == .cyr) ? cyrLang : latLang
         let flipLang = (script == .cyr) ? latLang : cyrLang
@@ -110,9 +112,9 @@ enum SmartConvert {
         // 2 буквы — только частотный список (NSSpellChecker на длине 2 ненадёжен), как decide.
         if core.count == 2 {
             if let cur = ShortWords.common(wordLang), cur.contains(core.lowercased()) { return .keep("s") }
-            let whole = DynamicKeyMapping.convertBidirectional(w)
+            let whole = DynamicKeyMapping.convertBidirectional(w, pair: pair)
             let wc = letterCore(whole)
-            if wc.count == 2, let oth = ShortWords.common(flipLang), oth.contains(wc.lowercased()) {
+            if wc.count == 2, ShortWords.isTarget(wc.lowercased(), lang: flipLang) {
                 return .flip(whole, flippedScript)
             }
             return .unresolved   // не в списке → по сигналу соседей
@@ -124,18 +126,18 @@ enum SmartConvert {
         // приложение заменило набранный ' (в ЙЦУКЕН на этой клавише э): «gj’n» → «поэт», не «по’т».
         let typed = script == .lat ? w.replacingOccurrences(of: "’", with: "'") : w
         // (1) флип целиком — ловит «ёлка» (`krf), «делю» (ltk.), «продолжение».
-        let whole = DynamicKeyMapping.convertBidirectional(typed)
+        let whole = DynamicKeyMapping.convertBidirectional(typed, pair: pair)
         let wc = letterCore(whole)
         if wc.count >= 2, isWordShape(wc), Dict.isValidTarget(wc.lowercased(), lang: flipLang) {
-            return .flip(punctFixup(original: typed, flipped: whole, towardLang: flipLang), flippedScript)
+            return .flip(punctFixup(original: typed, flipped: whole, pair: pair, towardLang: flipLang), flippedScript)
         }
         // (2) со снятым хвостом реальной пунктуации — «ghtlkj;tybt,» → «продолжение» + «,».
         let (body, suffix) = splitTrailingNonLetters(typed)
         if !suffix.isEmpty, !body.isEmpty {
-            let bflip = DynamicKeyMapping.convertBidirectional(body)
+            let bflip = DynamicKeyMapping.convertBidirectional(body, pair: pair)
             let bc = letterCore(bflip)
             if bc.count >= 2, isWordShape(bc), Dict.isValidTarget(bc.lowercased(), lang: flipLang) {
-                return .flip(bflip + DynamicKeyMapping.punctThroughPair(suffix, towardLang: flipLang), flippedScript)
+                return .flip(bflip + DynamicKeyMapping.punct(suffix, pair: pair, towardLang: flipLang), flippedScript)
             }
         }
         return .unresolved   // имя/бренд/термин, словарём не подтверждён → по сигналу
@@ -148,7 +150,8 @@ enum SmartConvert {
     /// ВАЖНО: главная защита научных «c»/«e» — ОТСУТСТВИЕ сигнала (сосед-слово валиден → target
     /// nil → сюда не входим). При СИЛЬНОМ сигнале «c»/«e» всё же флипаются (c→с, e→у — частотные
     /// 1-букв. слова), т.е. это часть агрессивности «умной» (по решению владельца, вариант A).
-    private static func signalFlip(_ orig: String, target: Script?, latLang: String, cyrLang: String) -> String {
+    private static func signalFlip(_ orig: String, target: Script?, latLang: String, cyrLang: String,
+                                   pair: LayoutPair) -> String {
         guard let target else { return orig }
         var lead = "", trail = ""
         var chars = Array(orig)
@@ -162,25 +165,47 @@ enum SmartConvert {
         // Комаров) словарь ловит в decideWord. Тянем только 1–2 буквы («до», «z») — их словарь
         // на длине 1–2 надёжно не решает, а частотные функц. слова важно дочинить.
         guard core.count <= 2 else { return orig }
-        let flipped = DynamicKeyMapping.convertBidirectional(core)
+        let flipped = DynamicKeyMapping.convertBidirectional(core, pair: pair)
         if core.count == 1 {                                    // одиночная — доп. страховка
             guard let fch = letterCore(flipped).first,
                   (target == .cyr ? cyr1 : lat1).contains(Character(fch.lowercased())) else { return orig }
         }
         // issue #33: окружающие знаки — сквозь направленную карту (знак→знак; Русская — ПК).
         let toward = (target == .cyr) ? cyrLang : latLang
-        return DynamicKeyMapping.punctThroughPair(lead, towardLang: toward)
+        return DynamicKeyMapping.punct(lead, pair: pair, towardLang: toward)
              + flipped
-             + DynamicKeyMapping.punctThroughPair(trail, towardLang: toward)
+             + DynamicKeyMapping.punct(trail, pair: pair, towardLang: toward)
     }
 
     // MARK: - Helpers
 
+    /// Две кириллические раскладки (ru ↔ uk): переводим только слова, которых нет в языке
+    /// набора и которые есть в языке цели («привыт» → «привіт»). nil — пара не такая.
+    @MainActor
+    private static func sameScript(_ text: String, pair: LayoutPair) -> String? {
+        guard let (from, to) = LayoutSwitcher.languages(of: pair), isCyrillicLang(from), isCyrillicLang(to),
+              Dict.isAvailable(from), Dict.isAvailable(to) else { return nil }
+        return tokenize(text).map { tok in
+            let core = letterCore(tok.str)
+            guard tok.isWord, core.count >= 2, dominantScript(core) == .cyr else { return tok.str }
+            let flipped = DynamicKeyMapping.convert(core, pair: pair)
+            guard flipped != core else { return tok.str }
+            if core.count == 2 {
+                guard ShortWords.common(from)?.contains(core.lowercased()) != true,
+                      ShortWords.isTarget(flipped.lowercased(), lang: to) else { return tok.str }
+            } else {
+                guard !Dict.isValidWordOrName(core.lowercased(), lang: from), isWordShape(flipped),
+                      Dict.isValidTarget(flipped.lowercased(), lang: to) else { return tok.str }
+            }
+            return tok.str.replacingOccurrences(of: core, with: flipped)
+        }.joined()
+    }
+
     /// Классификация пары раскладок: (латинский язык, кириллический язык) или nil, если пара
     /// не «латиница+кириллица» (тогда умный путь неприменим).
     @MainActor
-    private static func classifyPair() -> (latLang: String, cyrLang: String)? {
-        guard let (a, b) = LayoutSwitcher.currentAndOppositeLanguage() else { return nil }
+    private static func classifyPair(_ pair: LayoutPair) -> (latLang: String, cyrLang: String)? {
+        guard let (a, b) = LayoutSwitcher.languages(of: pair) else { return nil }
         let aCyr = isCyrillicLang(a), bCyr = isCyrillicLang(b)
         let aLat = isLatinLang(a), bLat = isLatinLang(b)
         if aCyr && bLat { return (b, a) }
@@ -189,12 +214,12 @@ enum SmartConvert {
     }
 
     private static let cyrillicLangs: Set<String> = ["ru", "uk", "be", "bg", "sr", "mk", "kk", "ky", "mn", "tg"]
-    private static func isCyrillicLang(_ lang: String) -> Bool {
+    static func isCyrillicLang(_ lang: String) -> Bool {
         cyrillicLangs.contains(String(lang.lowercased().prefix(2)))
     }
     // Латинская письменность = не кириллица и не иврит/греческий/армянский/грузинский/арабский.
     private static let nonLatinLangs: Set<String> = ["he", "iw", "el", "hy", "ka", "ar", "fa", "yi"]
-    private static func isLatinLang(_ lang: String) -> Bool {
+    static func isLatinLang(_ lang: String) -> Bool {
         let two = String(lang.lowercased().prefix(2))
         return !cyrillicLangs.contains(two) && !nonLatinLangs.contains(two)
     }
@@ -226,14 +251,14 @@ enum SmartConvert {
     /// Позиции, где не-буква ОСТАЛАСЬ не-буквой (двунаправленная карта её не разрешила или
     /// разрешила коллизией не туда), прогоняем через направленную карту знак→знак:
     /// «tkrb?» на Русской — ПК → «елки,». Несовпадение длин (прекомпоза) — отдаём как есть.
-    private static func punctFixup(original: String, flipped: String, towardLang: String) -> String {
+    private static func punctFixup(original: String, flipped: String, pair: LayoutPair, towardLang: String) -> String {
         let o = Array(original), f = Array(flipped)
         guard o.count == f.count, zip(o, f).contains(where: { !$0.0.isLetter && !$0.0.isNumber && !$0.1.isLetter }) else {
             return flipped
         }
         return String(zip(o, f).map { oc, fc in
             guard !oc.isLetter, !oc.isNumber, !fc.isLetter else { return fc }
-            let mapped = DynamicKeyMapping.punctThroughPair(String(oc), towardLang: towardLang)
+            let mapped = DynamicKeyMapping.punct(String(oc), pair: pair, towardLang: towardLang)
             return mapped.count == 1 ? mapped.first! : fc
         })
     }

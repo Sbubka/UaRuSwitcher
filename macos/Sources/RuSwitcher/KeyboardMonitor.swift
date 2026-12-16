@@ -87,7 +87,7 @@ final class KeyboardMonitor: @unchecked Sendable {
     var caretFlagEnabled = false
 
     // Конфиг триггера (кэш; обновляется в start/reconfigure)
-    private var triggerConfig = TriggerConfig.current()
+    var triggerConfig = TriggerConfig.current()
     /// Дополнительные хоткеи (смена раскладки #14, регистр #29, «всегда раскладка 1/2»,
     /// «в исключения»): у каждого своя машина тапа. Выключенные в словаре отсутствуют.
     private var detectors: [HotkeySlot: TapDetector] = [:]
@@ -142,16 +142,17 @@ final class KeyboardMonitor: @unchecked Sendable {
         let settings = SettingsManager.shared
         interceptBoundaryKeys = settings.wordEndOnEnter || settings.wordEndOnTab
         heldKeyUp = nil
+        let holdsKeys = interceptBoundaryKeys || triggerConfig.isHome
         var mask: CGEventMask =
             (1 << CGEventType.keyDown.rawValue)
             | (1 << CGEventType.flagsChanged.rawValue)
             | (1 << CGEventType.leftMouseDown.rawValue)
             | (1 << CGEventType.rightMouseDown.rawValue)
-        if interceptBoundaryKeys { mask |= (1 << CGEventType.keyUp.rawValue) }
+        if holdsKeys { mask |= (1 << CGEventType.keyUp.rawValue) }
 
-        // Caps Lock и придержка Enter/Tab требуют активного tap (consume): подавить
+        // Caps Lock, Home и придержка Enter/Tab требуют активного tap (consume): подавить
         // переключение регистра / придержать клавишу. Иначе listenOnly — не вмешиваемся в ввод.
-        let options: CGEventTapOptions = (triggerConfig.isCapsLock || interceptBoundaryKeys) ? .defaultTap : .listenOnly
+        let options: CGEventTapOptions = (triggerConfig.isCapsLock || holdsKeys) ? .defaultTap : .listenOnly
         tapIsActive = options == .defaultTap
         rslog("Tap options: \(options == .defaultTap ? "default" : "listenOnly") intercept=\(interceptBoundaryKeys)")
 
@@ -276,6 +277,31 @@ final class KeyboardMonitor: @unchecked Sendable {
         return true
     }
 
+    /// Триггер Home. Зовётся из колбэка tap'а ДО handleKeyDown: тот сбросил бы
+    /// буфер слова, и конвертировать было бы нечего. true — клавиша съедена, курсор не двигается.
+    /// С ⌘/⌃/⌥/⇧ это обычная Home (Shift+Home — выделение). Fn не смотрим: его бит у Home стоит
+    /// всегда. Пока RuSwitcher выключен и в окне удалённого стола Home тоже обычная.
+    func holdConvertKey(keyCode: UInt16, flags: CGEventFlags, autorepeat: Bool) -> Bool {
+        guard triggerConfig.isHome, KeyboardMonitor.isConvertKey(keyCode: keyCode, flags: flags) else { return false }
+        // Удержание: повторы идут за первым нажатием — съели его, едим и их, но не конвертируем.
+        if autorepeat { return heldKeyUp == keyCode }
+        guard SettingsManager.shared.autoSwitchEnabled, !AutoSwitchPolicy.shouldDeferToRemoteClient else {
+            if heldKeyUp == keyCode { heldKeyUp = nil }
+            return false
+        }
+        triggerArmed = false
+        disarmHotkeys()
+        lastTapTime = nil
+        heldKeyUp = keyCode
+        pendingTapContext = "home"
+        fireConversion()
+        return true
+    }
+
+    static func isConvertKey(keyCode: UInt16, flags: CGEventFlags) -> Bool {
+        keyCode == KC.home && flags.intersection(TriggerConfig.allModifiers).isEmpty
+    }
+
     /// 3.5.0b (ревью C1): выполнить body с выключенным tap'ом. Активный tap держит каждое
     /// событие, пока колбэк не ответит, а колбэк живёт в главном run loop: пути, которые с
     /// главного потока шлют Cmd+C / Shift+Cmd+← и ждут эффекта в usleep, иначе получали бы
@@ -297,7 +323,7 @@ final class KeyboardMonitor: @unchecked Sendable {
     }
 
     /// keyUp придержанной клавиши глотаем: повтор шлёт свою пару down/up.
-    fileprivate func swallowHeldKeyUp(_ keyCode: UInt16) -> Bool {
+    func swallowHeldKeyUp(_ keyCode: UInt16) -> Bool {
         guard let held = heldKeyUp, held == keyCode else { return false }
         heldKeyUp = nil
         return true
@@ -316,7 +342,7 @@ final class KeyboardMonitor: @unchecked Sendable {
 
     // MARK: - Event Handling
 
-    fileprivate func handleKeyDown(keyCode: UInt16, flags: CGEventFlags, char: Character? = nil) {
+    func handleKeyDown(keyCode: UInt16, flags: CGEventFlags, char: Character? = nil) {
         // На части клавиатур Глобус шлёт и keyDown (179): это не печать, хоткей Fn он сбивать
         // не должен (ревью #38).
         if keyCode == KC.globeKeyDown { return }
@@ -347,6 +373,13 @@ final class KeyboardMonitor: @unchecked Sendable {
 
         // Пробел — единственная граница через которую можно вернуться
         if keyCode == KC.space {
+            // Cmd+Пробел и Ctrl+Пробел — смена раскладки или Spotlight, символа в поле нет. Раньше
+            // это считалось концом слова: ручная смена раскладки сама запускала автоконверсию и
+            // стирала лишний символ. Option не смотрим: его бит бывает залипшим (см. выше).
+            if !flags.intersection([.maskCommand, .maskControl]).isEmpty {
+                fullReset()
+                return
+            }
             if currentWordLength > 0 {
                 wordBeforeBoundaryLength = currentWordLength
                 boundaryCount = 1
@@ -485,6 +518,9 @@ final class KeyboardMonitor: @unchecked Sendable {
             // чтобы не переключался регистр.
             registerTap()
             return true
+
+        case .home:
+            return false   // не модификатор, см. holdConvertKey
 
         case let .modifier(mask, left, right):
             if keyCode == KC.function, !triggerConfig.usesFn {   // Fn поверх триггера — не тап (#38)
@@ -676,6 +712,11 @@ private func keyboardCallback(
         // 3.5.0b: Enter/Tab на конце слова — придержать, приложение отправит клавишу само.
         if monitor.holdBoundaryKey(keyCode: keyCode, flags: event.flags,
                                             autorepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0) {
+            return nil
+        }
+        // Триггер Home — съесть, иначе курсор уедет от слова.
+        if monitor.holdConvertKey(keyCode: keyCode, flags: event.flags,
+                                  autorepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0) {
             return nil
         }
         // Удалёнка: Screen Sharing пробрасывает символы как keyCode 0 + юникод-payload.

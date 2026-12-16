@@ -1,0 +1,12 @@
+uk.dict.deflate and uk.common.deflate are Ukrainian word lists built with
+scripts/build_uk_dict.py. They are bundled with the application.
+
+Word forms: Ukrainian dictionary for LibreOffice (dict_uk project,
+https://github.com/brown-uk/dict_uk, package by Andriy Rysin), Mozilla Public
+License 1.1: https://www.mozilla.org/MPL/1.1/
+
+Selection of words by frequency: FrequencyWords by Hermit Dave
+(https://github.com/hermitdave/FrequencyWords, OpenSubtitles 2018 corpus),
+CC BY-SA 4.0: https://creativecommons.org/licenses/by-sa/4.0/
+
+This license covers only the word lists. RuSwitcher itself is MIT-licensed.

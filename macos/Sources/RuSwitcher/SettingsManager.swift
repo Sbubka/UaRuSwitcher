@@ -12,6 +12,8 @@ final class SettingsManager: @unchecked Sendable {
         static let autoSwitch = "com.ruswitcher.autoSwitch"
         static let layout1ID = "com.ruswitcher.layout1ID"
         static let layout2ID = "com.ruswitcher.layout2ID"
+        static let layout3ID = "com.ruswitcher.layout3ID"
+        static let respectManualLayout = "com.ruswitcher.respectManualLayout"
         static let debugLog = "com.ruswitcher.debugLog"
         static let skippedVersion = "com.ruswitcher.skippedVersion"
         static let lastUpdateCheck = "com.ruswitcher.lastUpdateCheck"
@@ -91,6 +93,19 @@ final class SettingsManager: @unchecked Sendable {
         set { defaults.set(newValue, forKey: Keys.layout2ID) }
     }
 
+    /// ID третьей раскладки: пустая строка — авто-определение, LayoutSwitcher.noLayout — нет.
+    var layout3ID: String {
+        get { defaults.string(forKey: Keys.layout3ID) ?? "" }
+        set { defaults.set(newValue, forKey: Keys.layout3ID) }
+    }
+
+    /// Раскладку сменил сам человек — автоконверсия её не оспаривает (ManualLayoutLock).
+    /// По умолчанию ВКЛ.
+    var respectManualLayout: Bool {
+        get { defaults.object(forKey: Keys.respectManualLayout) as? Bool ?? true }
+        set { defaults.set(newValue, forKey: Keys.respectManualLayout) }
+    }
+
     var debugLogEnabled: Bool {
         get { defaults.bool(forKey: Keys.debugLog) }
         set { defaults.set(newValue, forKey: Keys.debugLog) }
@@ -165,7 +180,7 @@ final class SettingsManager: @unchecked Sendable {
 
     // MARK: - Триггер конвертации
 
-    /// Клавиша-триггер: "option" | "command" | "control" | "shift" | "capsLock".
+    /// Клавиша-триггер: "option" | "command" | "control" | "shift" | "capsLock" | "home".
     /// Дефолт — option (как было до 2.3, поведение не меняется).
     var triggerKey: String {
         get { defaults.string(forKey: Keys.triggerKey) ?? "option" }
@@ -273,7 +288,11 @@ final class SettingsManager: @unchecked Sendable {
     /// По умолчанию ВЫКЛ — точность важнее, не делаем ничего без явного включения.
     var autoConvert: Bool {
         get { defaults.bool(forKey: Keys.autoConvert) }
-        set { defaults.set(newValue, forKey: Keys.autoConvert) }
+        set {
+            defaults.set(newValue, forKey: Keys.autoConvert)
+            // Ни одна клавиша не выбрана — автоконверсия включена, но никогда не сработает.
+            if newValue, !wordEndOnSpace, !wordEndOnEnter, !wordEndOnTab { wordEndOnSpace = true }
+        }
     }
 
     /// issue #22 (вариант B): умная по-словная конверсия выделения — флипаем только слова не в

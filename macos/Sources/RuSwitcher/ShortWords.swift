@@ -34,11 +34,28 @@ enum ShortWords {
         "to", "it", "of", "is", "in", "we", "me", "he", "my", "on", "do", "no",
         "be", "so", "go", "if", "up", "at", "as", "an", "us", "or", "by", "am",
         "ok", "hi", "oh", "ah", "um", "mr", "ya",
+    ]
+
+    /// Английские сокращения, которые только защищаем: набранное «vs» не станет «мы». Целью
+    /// конверсии они не бывают: «мі» в украинской раскладке — это «мы», а не «vs».
+    private static let enKeepOnly: Set<String> = [
         // Отклоняемые неоднозначные (реальные en-токены, образ = частое ru-слово):
         // vs→«мы» dj→«во» kb→«ли» jr→«ок» bp→«из» ye→«ну» ds→«вы» jq→«ой».
         "vs", "dj", "kb", "jr", "bp", "ye", "ds",
         "jq",   // утилита jq, образ «ой»
+        "ps",   // образ «зі»
+        "sp",   // образ «із»
         "im",   // небрежное «I'm»: «im.» иначе становилось «шью» (образ «шь» не русское слово)
+    ]
+
+    /// Украинские. «ns» — это и «ты», и «ті»: между языками выбирает последняя кириллическая
+    /// раскладка (LayoutDetector.pickTarget). «db» → «ви» и «lt» → «де» оставлены: украинские слова тут
+    /// несравнимо чаще.
+    private static let uk: Set<String> = [
+        "не", "ти", "на", "ми", "ви", "та", "що", "це", "як", "до", "за", "по", "із", "зі",
+        "їх", "їй", "її", "їм", "ні", "чи", "бо", "же", "би", "де", "ще", "то", "ту", "ті",
+        "ці", "цю", "ця", "ну", "об", "од", "ой", "ах", "ох", "ух", "ех", "ей", "хм", "ха",
+        "ок",
     ]
 
     /// Набор частотных коротких слов для языка (по 2-буквенному коду), либо nil,
@@ -46,8 +63,15 @@ enum ShortWords {
     static func common(_ lang: String) -> Set<String>? {
         switch String(lang.prefix(2)) {
         case "ru": return ru
-        case "en": return en
+        case "en": return en.union(enKeepOnly)
+        case "uk": return uk
         default:   return nil
         }
+    }
+
+    /// Может ли слово быть результатом конверсии.
+    static func isTarget(_ word: String, lang: String) -> Bool {
+        if lang.hasPrefix("en"), enKeepOnly.contains(word) { return false }
+        return common(lang)?.contains(word) == true
     }
 }

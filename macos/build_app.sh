@@ -66,6 +66,10 @@ echo "→ Stamped Info.plist: CFBundleShortVersionString=$SHORT_VERSION$DEV_TAG 
 # 5. Копируем иконку
 cp "$PROJECT_DIR/RuSwitcher.icns" "$APP_BUNDLE/Contents/Resources/RuSwitcher.icns"
 
+# 5a. Встроенный украинский словарь (BundledDict)
+cp "$PROJECT_DIR"/Resources/uk.*.deflate "$APP_BUNDLE/Contents/Resources/"
+cp "$PROJECT_DIR/Resources/LICENSE" "$APP_BUNDLE/Contents/Resources/uk.dict.LICENSE"
+
 # 6. Создаём PkgInfo
 echo -n "APPL????" > "$APP_BUNDLE/Contents/PkgInfo"
 

@@ -17,6 +17,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var caretIndicator: CaretIndicator?   // issue #10: флаг у каретки (бета, по умолчанию OFF)
     private var startedAsLoginItem = false
     private let secureNotice = SecureInputNotice()  // issue #27: подсказка о защ. вводе без кражи фокуса
+    private var manualLock = ManualLayoutLock()   // раскладку выбрал человек — автоконверсия её не трогает
+    private var undoOffer = 0                     // поколение отложенного предложения «в исключения»
     private var lastFlagShown: String?            // идентичность раскладки для детекта смены (не title!)
     private var badgeCache: [String: NSImage] = [:]  // монохромные плашки, чтобы не перерисовывать 2с-опросом
 
@@ -141,6 +143,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                           body: String(format: L10n.securePausedBody, holder))
     }
 
+    // MARK: - Смена раскладки
+
+    private func switchByProgram(to id: String) {
+        LayoutSwitcher.switchTo(layoutID: id)
+        LayoutSwitcher.noteUsed(id)
+        manualLock.programSwitched(to: id)
+        updateStatusIcon()
+    }
+
+    private func switchByUser(to id: String) {
+        LayoutSwitcher.switchTo(layoutID: id)
+        LayoutSwitcher.noteUsed(id)
+        manualLock.userSwitched(to: id)
+        updateStatusIcon()
+    }
+
+    /// Триггер заменил текст: ставим раскладку варианта, который теперь в поле. Это исправление
+    /// слова, а не ручной выбор раскладки: иначе первое же нажатие триггера глушило бы
+    /// автоконверсию до смены приложения. Само слово повторно не тронем: буфер уже сброшен.
+    private func followTrigger() {
+        keyboardMonitor.markConverted()
+        if let id = textConverter.layoutOnScreen { switchByProgram(to: id) }
+    }
+
+    /// Текущая раскладка могла смениться мимо нас (системное сочетание, меню ввода).
+    private func observeLayout() {
+        let id = LayoutSwitcher.currentLayoutID()
+        LayoutSwitcher.noteUsed(id)
+        manualLock.observe(id, secureInput: AutoSwitchPolicy.secureInputActive)
+    }
+
+    /// Триггер вернул набранное. Круг из трёх вариантов может идти дальше, и окно вопроса
+    /// перебило бы его: ждём паузу без нажатий.
+    private func offerExceptionWhenSettled() {
+        undoOffer += 1
+        guard textConverter.isBackToTyped else { return }
+        guard textConverter.hasLongCycle else { offerExceptionAfterUndo(); return }
+        let offer = undoOffer
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            guard let self, self.undoOffer == offer, self.textConverter.isBackToTyped,
+                  !self.keyboardMonitor.keysTypedSinceConversion else { return }
+            self.offerExceptionAfterUndo()
+        }
+    }
+
     private func offerExceptionAfterUndo() {
         guard let last = lastAutoConverted, Date().timeIntervalSince(last.at) < 8 else { return }
         lastAutoConverted = nil
@@ -167,6 +214,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         perAppLayoutManager.onLayoutRestored = { [weak self] in
             self?.keyboardMonitor.markConverted()
             self?.textConverter.clearState()
+            self?.manualLock.programSwitched(to: LayoutSwitcher.currentLayoutID())
             self?.updateStatusIcon()
         }
         perAppLayoutManager.start()
@@ -387,8 +435,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     // Удалёнка: текст конвертит офисный инстанс по реальным проброшенным символам
                     // (Fix №6). А здесь меняем СВОЮ раскладку — чтобы дальнейший ввод пошёл уже
                     // в правильной раскладке и не пришлось конвертить каждое слово.
-                    LayoutSwitcher.switchToOpposite()
-                    self.updateStatusIcon()
+                    if let t = LayoutSwitcher.targets(from: LayoutSwitcher.currentLayoutID()).first { self.switchByUser(to: t) }
                     rslog("trigger: local layout switched, conversion handled by controlled instance")
                     return
                 }
@@ -401,9 +448,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.logSurface("trigger")
                 if SpotlightAX.isActive() {
                     if self.textConverter.convertSpotlight() {
-                        self.keyboardMonitor.markConverted()
-                        LayoutSwitcher.switchToOpposite()
-                        self.updateStatusIcon()
+                        self.followTrigger()
                         self.lastAutoConverted = nil
                     }
                     return
@@ -419,9 +464,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         // только при ПУСТОМ/сброшенном буфере (пунктуация/Enter/сдвиг курсора).
                         if !self.keyboardMonitor.lineKeys.isEmpty {
                             if self.textConverter.convertLineBuffer(self.keyboardMonitor.lineKeys) {
-                                self.keyboardMonitor.markConverted()
-                                LayoutSwitcher.switchToOpposite()
-                                self.updateStatusIcon()
+                                self.followTrigger()
                                 self.lastAutoConverted = nil
                             }
                             return
@@ -429,9 +472,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     } else {
                         // Обычные приложения: сами выделяем строку (Shift+Cmd+←) и конвертируем.
                         if self.textConverter.convertLine() {
-                            self.keyboardMonitor.markConverted()
-                            LayoutSwitcher.switchToOpposite()
-                            self.updateStatusIcon()
+                            self.followTrigger()
                             self.lastAutoConverted = nil
                         }
                         return   // whole-line в обычной проге — всегда завершаем (не last-word)
@@ -440,12 +481,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let keys = self.keyboardMonitor.currentWordKeys
                 let prevKeys = self.keyboardMonitor.prevWordKeys
                 let bc = self.keyboardMonitor.boundaryCount
-                let fixed = self.twoCapsFixed(keys.isEmpty ? prevKeys : keys)
+                let word = keys.isEmpty ? prevKeys : keys
+                let targets = LayoutCycle.wordTargets(word, from: LayoutSwitcher.currentLayoutID())
+                let fix = self.twoCapsFix(word)
                 if self.textConverter.convert(wordKeys: keys, prevWordKeys: prevKeys, boundaryCount: bc,
-                                              convertedOverride: fixed) {
-                    self.keyboardMonitor.markConverted()
-                    LayoutSwitcher.switchToOpposite()
-                    self.updateStatusIcon()
+                                              targets: targets, fix: fix) {
+                    self.followTrigger()
                     self.lastAutoConverted = nil
                 }
             },
@@ -457,8 +498,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     // Удалёнка: текст конвертит офисный инстанс по реальным проброшенным символам
                     // (Fix №6). А здесь меняем СВОЮ раскладку — чтобы дальнейший ввод пошёл уже
                     // в правильной раскладке и не пришлось конвертить каждое слово.
-                    LayoutSwitcher.switchToOpposite()
-                    self.updateStatusIcon()
+                    if let t = LayoutSwitcher.targets(from: LayoutSwitcher.currentLayoutID()).first { self.switchByUser(to: t) }
                     rslog("trigger: local layout switched, conversion handled by controlled instance")
                     return
                 }
@@ -468,21 +508,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 // по счётчику — ровно то, чего избегаем).
                 if SpotlightAX.isActive() {
                     if self.textConverter.convertSpotlight() {
-                        self.keyboardMonitor.markConverted()
-                        LayoutSwitcher.switchToOpposite()
-                        self.updateStatusIcon()
+                        self.followTrigger()
                     }
                     return
                 }
-                // 3.5.0b: откат автозамены/правки раскладку не трогает (её и не меняли).
-                let switchesLayout = self.textConverter.lastUndoSwitchesLayout
+                // 3.5.0b: откат автозамены/правки раскладку не трогает (layoutOnScreen == nil).
                 if self.textConverter.reconvert() {
-                    self.keyboardMonitor.markConverted()
-                    if switchesLayout {
-                        LayoutSwitcher.switchToOpposite()
-                        self.updateStatusIcon()
-                    }
-                    self.offerExceptionAfterUndo()
+                    self.followTrigger()
+                    self.offerExceptionWhenSettled()
                 }
             }
         ) {
@@ -509,21 +542,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // issue #14: хоткей чистого переключения раскладки (без конверсии). Буфер после
         // явной смены раскладки неактуален — тот же паттерн, что per-app restore и меню.
         keyboardMonitor.onSwitchHotkey = { [weak self] in
-            guard let self, SettingsManager.shared.autoSwitchEnabled else { return }
+            guard let self, SettingsManager.shared.autoSwitchEnabled,
+                  let next = LayoutSwitcher.nextInRing(after: LayoutSwitcher.currentLayoutID()) else { return }
             if AutoSwitchPolicy.shouldDeferToRemoteClient {
                 // Удалёнка (фокус в клиенте Screen Sharing): переключаем только СВОЮ
                 // раскладку, как defer-ветка триггера. markConverted/clearState тут лишние —
                 // буфер наполняется через handleForwardedChar, а проброшенные модификаторы
                 // сами переключат раскладку на контролируемой машине.
-                LayoutSwitcher.switchToOpposite()
-                self.updateStatusIcon()
+                self.switchByUser(to: next)
                 rslog("switch hotkey: local layout switched (remote client focused)")
                 return
             }
-            LayoutSwitcher.switchToOpposite()
+            self.switchByUser(to: next)
             self.keyboardMonitor.markConverted()
             self.textConverter.clearState()
-            self.updateStatusIcon()
         }
         // «Всегда раскладка 1/2» (запрос kobygold, discussion #32): детерминированно, без
         // переключателя — не надо смотреть на индикатор. Уже стоит нужная — ничего не делаем.
@@ -540,12 +572,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 NSSound.beep()
                 return
             }
-            LayoutSwitcher.switchTo(layoutID: id)
+            self.switchByUser(to: id)
             if !AutoSwitchPolicy.shouldDeferToRemoteClient {   // удалёнка: буфер живёт на той стороне
                 self.keyboardMonitor.markConverted()
                 self.textConverter.clearState()
             }
-            self.updateStatusIcon()
         }
         // Хоткей «в исключения» (запрос из Telegram): выделил слово или только что его набрал →
         // хоткей → слово в «Никогда не конвертировать», без похода в настройки.
@@ -615,6 +646,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let keys: [TypedKey]
         let pair: (original: String, converted: String)
         let langs: (current: String, opposite: String)
+        /// Раскладка, в которой слово набрано, и раскладка, в которую его переводим.
+        let currentID: String
+        let targetID: String
     }
 
     /// Общие гейты и решение конвейера конца слова (3.5.0b): автозамена → конверсия раскладки
@@ -631,7 +665,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             rslog("auto: bail focus-changed"); return nil  // фокус уехал между границей и сейчас
         }
         guard !allKeys.isEmpty else { rslog("auto: bail empty-keys"); return nil }  // курсор уехал — небезопасно
-        guard let fullPair = DynamicKeyMapping.convertKeys(allKeys) else { rslog("auto: bail convertKeys-nil"); return nil }
+        observeLayout()   // уведомление о ручной смене раскладки могло ещё не дойти
+        let currentID = LayoutSwitcher.currentLayoutID()
 
         // Язык для детектора. Для проброшенного через удалёнку текста (все символы — char)
         // направление определяем по СКРИПТУ набранного, а не по раскладке офисной машины:
@@ -643,78 +678,96 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // управляемая, иначе она переключит свою раскладку на слово, которое та не тронет (#41).
         let remoteClient = settings.remoteDesktopMode && AutoSwitchPolicy.isRemoteDesktopClient(frontID)
         let suffixConvertible = !charOnly && !remoteClient
-        let langs: (current: String, opposite: String)
-        if charOnly {
-            let typedIsCyrillic = fullPair.original.unicodeScalars.contains { $0.value >= 0x0400 && $0.value <= 0x04FF }
-            langs = typedIsCyrillic ? ("ru", "en") : ("en", "ru")
-        } else if let l = LayoutSwitcher.currentAndOppositeLanguage() {
-            langs = l
-        } else {
-            rslog("auto: bail langs-nil"); return nil
+        // Во что слово могло бы превратиться: по кандидату на каждую другую раскладку круга,
+        // вероятные первыми.
+        var candidates: [WordCtx] = []
+        for id in LayoutSwitcher.targets(from: currentID) {
+            let direction = LayoutPair(sourceID: currentID, targetID: id)
+            guard let pair = DynamicKeyMapping.convertKeys(allKeys, pair: direction),
+                  let l = LayoutSwitcher.languages(of: direction) else { continue }
+            candidates.append(WordCtx(keys: allKeys, pair: pair, langs: l, currentID: currentID, targetID: id))
         }
-
-        let cur = String(langs.current.prefix(2)), oth = String(langs.opposite.prefix(2))
+        guard let first = candidates.first else { rslog("auto: bail no-candidates"); return nil }
+        if charOnly {
+            let typedIsCyrillic = first.pair.original.unicodeScalars.contains { $0.value >= 0x0400 && $0.value <= 0x04FF }
+            candidates = [WordCtx(keys: allKeys, pair: first.pair, langs: typedIsCyrillic ? ("ru", "en") : ("en", "ru"),
+                                  currentID: currentID, targetID: first.targetID)]
+        }
+        var chosen = candidates[0]
+        let typed = first.pair.original
+        func two(_ lang: String) -> String { String(lang.prefix(2)) }
+        let cur = two(chosen.langs.current)
         let capsLock = allKeys.contains { $0.caps }
         // Таблицы клавиш пары — для автозамены и правок; у проброшенного удалёнкой текста
         // клавиш нет, там работает только конверсия.
-        let tables = charOnly ? nil : DynamicKeyMapping.pairKeyTables()
+        let tables = charOnly ? nil : DynamicKeyMapping.ringKeyTables()
         var cfg = WordEndConfig()
-        cfg.autoConvert = settings.autoConvert
+        // Раскладку выбрал человек — слова в ней не конвертируем. Автозамена сокращений и
+        // правки опечаток раскладку не меняют и работают как обычно.
+        let manual = settings.respectManualLayout && manualLock.blocksAuto(in: currentID)
+        if manual, settings.autoConvert { rslog("auto: layout chosen by user — no conversion") }
+        cfg.autoConvert = settings.autoConvert && !manual
         cfg.twoCaps = settings.fixTwoCaps && !capsLock
         cfg.typos = settings.fixTypos
-        cfg.hebrewPair = LayoutDetector.isHebrew(langs.current) || LayoutDetector.isHebrew(langs.opposite)
+        cfg.hebrewPair = candidates.contains { LayoutDetector.isHebrew($0.langs.current) || LayoutDetector.isHebrew($0.langs.opposite) }
 
         let deps = WordEndDeps(
             abbreviation: {
                 guard let t = tables else { return nil }
                 let list = settings.abbreviations
                 guard !list.isEmpty else { return nil }
-                let revs = [Abbreviations.reverseTable(t.current), Abbreviations.reverseTable(t.other)]
+                let revs = ([t.current] + t.others).map(Abbreviations.reverseTable)
                 return Abbreviations.match(allKeys, list: list, reverses: revs)?.full
             },
             convertPlan: {
                 // Хвост слова (#15, #35): «ghbdtn,» → ядро «привет» + запятая литералом;
                 // «pyf.» → «знаю» целиком; «levf.» (дума. / думаю) → неоднозначно, не трогаем.
-                let plan = LayoutDetector.plan(typed: fullPair.original, converted: fullPair.converted,
-                                               canSplit: fullPair.original.count == allKeys.count,
-                                               currentLang: langs.current, otherLang: langs.opposite,
-                                               capsLock: capsLock, suffixConvertible: suffixConvertible)
-                guard case .convert(let core) = plan else {
-                    rslog("auto: len=\(fullPair.original.count) \(langs.current)/\(langs.opposite) plan=\(plan)")  // слова не логируем (приватность)
+                let plans = candidates.map { c in
+                    LayoutDetector.plan(typed: c.pair.original, converted: c.pair.converted,
+                                        canSplit: c.pair.original.count == allKeys.count,
+                                        currentLang: c.langs.current, otherLang: c.langs.opposite,
+                                        capsLock: capsLock, suffixConvertible: suffixConvertible)
+                }
+                guard let (index, core) = LayoutDetector.pickTarget(plans) else {
+                    // слова не логируем (приватность)
+                    rslog("auto: len=\(typed.count) \(cur) " + zip(candidates, plans).map { "\($0.langs.opposite)=\($1)" }.joined(separator: " "))
                     return nil
                 }
+                chosen = candidates[index]
                 return core
             },
-            convertedCore: { String(fullPair.converted.prefix($0)) },
-            isTargetWord: { Dict.isValidTarget($0, lang: oth) },
+            convertedCore: { String(chosen.pair.converted.prefix($0)) },
+            isTargetWord: { Dict.isValidTarget($0, lang: two(chosen.langs.opposite)) },
             isCurrentWord: { Dict.isValidTarget($0, lang: cur) },
             numberFix: {
                 guard let t = tables else { return nil }
-                return TextFixes.fixNumber(keys: allKeys, typed: fullPair.original,
-                                           otherChar: { t.other[KeyStroke(code: $0, shift: false)] })
+                return TextFixes.fixNumber(keys: allKeys, typed: typed,
+                                           otherChar: { t.others[0][KeyStroke(code: $0, shift: false)] })
             },
             typoFix: {
                 guard let t = tables, Dict.isAvailable(cur), !capsLock else { return nil }
                 // Набрано не в той раскладке (автоконверсия выключена) — не «чиним» в чужое слово.
-                if Dict.isValidTarget(fullPair.converted.lowercased(), lang: oth) { return nil }
+                if candidates.contains(where: { Dict.isValidTarget($0.pair.converted.lowercased(), lang: two($0.langs.opposite)) }) { return nil }
                 let pack = FrequencyPacks.pack(for: cur)
                 return TextFixes.fixTypo(
-                    keys: allKeys, typed: fullPair.original,
+                    keys: allKeys, typed: typed,
                     charFor: { t.current[KeyStroke(code: $0, shift: $1)] },
                     isTypedWord: { Dict.isValidTarget($0, lang: cur) },
                     // Пак — первым: двоичный поиск дешевле NSSpellChecker.
                     isCandidateWord: { (pack?.contains($0) ?? true) && Dict.isValidWord($0, lang: cur) })
             },
             isDeniedWord: {
-                let core = LayoutDetector.trailingCoreLength(typed: fullPair.original, converted: fullPair.converted,
-                                                             suffixConvertible: suffixConvertible)
-                return AutoSwitchPolicy.isDeniedWord(fullPair.original, fullPair.converted)
-                    || AutoSwitchPolicy.isDeniedWord(String(fullPair.original.prefix(core)),
-                                                     String(fullPair.converted.prefix(core)))
+                candidates.contains { c in
+                    let core = LayoutDetector.trailingCoreLength(typed: c.pair.original, converted: c.pair.converted,
+                                                                 suffixConvertible: suffixConvertible)
+                    return AutoSwitchPolicy.isDeniedWord(c.pair.original, c.pair.converted)
+                        || AutoSwitchPolicy.isDeniedWord(String(c.pair.original.prefix(core)),
+                                                         String(c.pair.converted.prefix(core)))
+                }
             })
-        let action = WordEndPipeline.decide(typed: fullPair.original, config: cfg, deps: deps)
-        rslog("auto: len=\(fullPair.original.count) action=\(Self.logName(action))")   // слова не логируем
-        return (action, WordCtx(keys: allKeys, pair: fullPair, langs: langs))
+        let action = WordEndPipeline.decide(typed: typed, config: cfg, deps: deps)
+        rslog("auto: len=\(typed.count) action=\(Self.logName(action))")   // слова не логируем
+        return (action, chosen)
     }
 
     private static func logName(_ a: WordEndAction) -> String {
@@ -735,13 +788,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// #49: «Исправлять две заглавные» и на ручном триггере — «RJulf» → «Когда», а не «КОгда».
     /// От четырёх букв: на трёх это часто единицы («VDn» → «МВт», а не «Мвт»).
-    /// nil — исправлять нечего (или опция выключена, или Caps Lock).
-    private func twoCapsFixed(_ keys: [TypedKey]) -> String? {
-        guard SettingsManager.shared.fixTwoCaps, keys.count >= 4, !keys.contains(where: { $0.caps }),
-              let pair = DynamicKeyMapping.convertKeys(keys),
-              let langs = LayoutSwitcher.currentAndOppositeLanguage() else { return nil }
-        let oth = String(langs.opposite.prefix(2))
-        return TextFixes.fixTwoCaps(pair.converted, isWord: { Dict.isValidTarget($0, lang: oth) })
+    /// Замыкание для TextConverter.convert: nil — исправлять нечего (или опция выключена, или Caps Lock).
+    private func twoCapsFix(_ keys: [TypedKey]) -> (String, String) -> String? {
+        guard SettingsManager.shared.fixTwoCaps, keys.count >= 4, !keys.contains(where: { $0.caps }) else { return { _, _ in nil } }
+        return { converted, layoutID in
+            guard let lang = LayoutSwitcher.language(of: layoutID) else { return nil }
+            return TextFixes.fixTwoCaps(converted, isWord: { Dict.isValidTarget($0, lang: lang) })
+        }
     }
 
     /// Конвейер на пробеле: пробел уже в поле, стираем слово с пробелами и печатаем результат.
@@ -763,8 +816,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // оставляет лишнюю букву, #16).
             guard !deferToRemote, !SpotlightAX.isActive() else { return }
             let spaces = String(repeating: " ", count: bc)
-            if textConverter.replaceTail(deleteCount: ctx.keys.count + bc, insert: text + spaces,
-                                         undoOriginal: ctx.pair.original + spaces) {
+            let onScreen = DynamicKeyMapping.screenText(ctx.keys, spaces: bc, layoutID: ctx.currentID)
+                ?? ctx.pair.original + spaces
+            if textConverter.replaceTail(deleteCount: onScreen.count, insert: text + spaces,
+                                         undoOriginal: onScreen) {
                 keyboardMonitor.markConverted()
                 // Откат опечатки или числа предлагает «в исключения». Автозамены — нет (своё
                 // сокращение), двух заглавных — тоже: в список ушло бы «когда» в нижнем регистре
@@ -783,7 +838,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                     boundaryCount bc: Int, deferToRemote: Bool) {
         let suffix = String(ctx.pair.original.dropFirst(coreLength))
         let keys = suffix.isEmpty ? ctx.keys : Array(ctx.keys.prefix(coreLength))
-        guard let pair = suffix.isEmpty ? ctx.pair : DynamicKeyMapping.convertKeys(keys) else {
+        let direction = LayoutPair(sourceID: ctx.currentID, targetID: ctx.targetID)
+        guard let pair = suffix.isEmpty ? ctx.pair : DynamicKeyMapping.convertKeys(keys, pair: direction) else {
             rslog("auto: bail convertKeys-nil"); return
         }
         if AutoSwitchPolicy.isDeniedWord(pair.original, pair.converted) { rslog("auto: bail denied-word"); return }
@@ -792,8 +848,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if deferToRemote {
             // Удалёнка: текст конвертит офисный инстанс по реальным проброшенным символам.
             // Здесь меняем СВОЮ раскладку — чтобы дальнейший ввод пошёл уже в правильной.
-            LayoutSwitcher.switchToOpposite()
-            updateStatusIcon()
+            switchByProgram(to: ctx.targetID)
             rslog("auto: local layout switched, conversion handled by controlled instance")
             return
         }
@@ -805,29 +860,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         logSurface("auto")
         if SpotlightAX.isActive() {
             if suffix.isEmpty,
-               textConverter.convertSpotlightWord(converted: fixedCore ?? pair.converted, boundaryCount: bc) {
+               textConverter.convertSpotlightWord(converted: fixedCore ?? pair.converted, layoutID: ctx.targetID,
+                                                   boundaryCount: bc) {
                 keyboardMonitor.markConverted()
-                LayoutSwitcher.switchToOpposite()
-                updateStatusIcon()
+                switchByProgram(to: ctx.targetID)
                 lastAutoConverted = (pair.original, Date())
             }
             return   // Spotlight: обычный count-путь неприменим
         }
 
         rslog("auto: convert \(keys.count) keys (+\(suffix.count) punct, +\(bc) sp)")
-        // issue #33: хвост-знак конвертим сквозь пару, когда с обеих сторон знак
-        // (Русская — ПК: «tkrb?» → «елки,»); буква по ту сторону — литерал (issue #15).
-        // Скептик (HIGH): на удалёнке клавиши приходят символами (char-only), направление
-        // определено по СКРИПТУ, а локальная раскладка может быть любой — карта пары дала бы
-        // мусор (RU '?'→'&'). Для проброшенного текста суффикс остаётся литералом.
-        let convertedSuffix = keys.allSatisfy({ $0.char != nil })
-            ? suffix : DynamicKeyMapping.punctThroughCurrentPair(suffix)
+        // Хвост-знак (#15, #33) и варианты для остальных раскладок круга собирает convert.
+        let others = LayoutSwitcher.targets(from: ctx.currentID).filter { $0 != ctx.targetID }
         if textConverter.convert(wordKeys: [], prevWordKeys: keys, boundaryCount: bc,
-                                 passthroughSuffix: convertedSuffix, typedSuffix: suffix,
-                                 convertedOverride: fixedCore) {
+                                 targets: [ctx.targetID] + others,
+                                 typedSuffix: Array(ctx.keys.dropFirst(coreLength)), auto: true,
+                                 fix: { _, id in id == ctx.targetID ? fixedCore : nil }) {
             keyboardMonitor.markConverted()
-            LayoutSwitcher.switchToOpposite()
-            updateStatusIcon()
+            switchByProgram(to: ctx.targetID)
             lastAutoConverted = (pair.original, Date())
         }
     }
@@ -859,23 +909,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .convert(let core, let fixedCore):
             let suffix = String(ctx.pair.original.dropFirst(core))
             let coreKeys = suffix.isEmpty ? ctx.keys : Array(ctx.keys.prefix(core))
-            guard let pair = suffix.isEmpty ? ctx.pair : DynamicKeyMapping.convertKeys(coreKeys),
+            let direction = LayoutPair(sourceID: ctx.currentID, targetID: ctx.targetID)
+            guard let pair = suffix.isEmpty ? ctx.pair : DynamicKeyMapping.convertKeys(coreKeys, pair: direction),
                   !AutoSwitchPolicy.isDeniedWord(pair.original, pair.converted) else { return false }
             // Проброшенный удалёнкой текст: хвост литералом, как в performAutoConvert (скептик #33).
-            let tail = coreKeys.allSatisfy({ $0.char != nil }) ? suffix : DynamicKeyMapping.punctThroughCurrentPair(suffix)
+            let tail = coreKeys.allSatisfy({ $0.char != nil }) ? suffix : DynamicKeyMapping.punct(suffix, pair: direction)
             insert = (fixedCore ?? pair.converted) + tail
             switchLayout = true
         }
         rslog("wordEnd \(key): replace \(ctx.keys.count) → \(insert.count)")
         // Сразу, без main.async (ревью M2): замена встаёт в очередь инжекта раньше, чем
         // успеют прийти клавиши, нажатые после Enter.
-        let replaced = textConverter.replaceTail(deleteCount: ctx.keys.count, insert: insert,
-                                                 repostKey: (keyCode, flags), completionAfter: ctx.pair.original,
+        let onScreen = DynamicKeyMapping.screenText(ctx.keys, spaces: 0, layoutID: ctx.currentID) ?? ctx.pair.original
+        let replaced = textConverter.replaceTail(deleteCount: onScreen.count, insert: insert,
+                                                 repostKey: (keyCode, flags), completionAfter: onScreen,
                                                  skipIfInlineCompletion: isTypo)
         lastAutoConverted = nil
         if replaced, switchLayout {   // ревью M1: замены не было — раскладку не трогаем
-            LayoutSwitcher.switchToOpposite()
-            updateStatusIcon()
+            switchByProgram(to: ctx.targetID)
         }
         return true
     }
@@ -938,7 +989,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard !SpotlightAX.isActive() else { NSSound.beep(); return }   // AX-выделение было бы у окна за Spotlight
         var word = ""
         if !keyboardMonitor.currentWordKeys.isEmpty {
-            word = DynamicKeyMapping.convertKeys(keyboardMonitor.currentWordKeys)?.original ?? ""
+            word = DynamicKeyMapping.convertKeys(keyboardMonitor.currentWordKeys, pair: LayoutSwitcher.currentPair())?.original ?? ""
         } else {
             let ax = textConverter.selectedTextAX()
             if let sel = ax, !sel.isEmpty {
@@ -948,7 +999,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             word = word.trimmingCharacters(in: .whitespacesAndNewlines)
             if word.isEmpty, !keyboardMonitor.prevWordKeys.isEmpty {
-                word = DynamicKeyMapping.convertKeys(keyboardMonitor.prevWordKeys)?.original ?? ""
+                word = DynamicKeyMapping.convertKeys(keyboardMonitor.prevWordKeys, pair: LayoutSwitcher.currentPair())?.original ?? ""
             }
             if word.isEmpty, let last = lastAutoConverted, Date().timeIntervalSince(last.at) < 8 {
                 word = last.word
@@ -975,7 +1026,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func offerFrequencyPacksIfNeeded() {
         let settings = SettingsManager.shared
         guard settings.autoConvert, !settings.frequencyPacks, !settings.frequencyPacksOffered,
-              LayoutSwitcher.pairLanguages().contains("ru") else { return }
+              LayoutSwitcher.ringLanguages().contains("ru") else { return }
         settings.frequencyPacksOffered = true
 
         let alert = NSAlert()
@@ -1024,7 +1075,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             object: nil,
             suspensionBehavior: .deliverImmediately
         )
+        // Ручной выбор раскладки действует в пределах приложения (ManualLayoutLock).
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(appActivated), name: NSWorkspace.didActivateApplicationNotification, object: nil)
     }
+
+    @objc private func appActivated() { manualLock.appActivated() }
 
     @objc private func systemInputSourceChanged() {
         updateStatusIcon()
@@ -1184,14 +1240,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func selectLayout(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String,
               id != LayoutSwitcher.currentLayoutID() else { return }
-        LayoutSwitcher.switchTo(layoutID: id)
         // Явная смена раскладки делает набранный буфер неактуальным — как при per-app restore.
         keyboardMonitor.markConverted()
         textConverter.clearState()
-        updateStatusIcon()
+        switchByUser(to: id)
     }
 
     func updateStatusIcon() {
+        observeLayout()   // зовётся и по уведомлению системы, и 2-секундным опросом
         let flag = flagForCurrentLayout()
         // Каретку дёргаем ТОЛЬКО при реальной смене раскладки: updateStatusIcon зовётся ещё и
         // 2-секундным опросом-страховкой, иначе флаг у каретки выскакивал бы каждые 2с.
@@ -1531,7 +1587,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         let os = ProcessInfo.processInfo.operatingSystemVersionString
-        let layouts = LayoutSwitcher.currentAndOppositeLanguage().map { "\($0.current)/\($0.opposite)" } ?? "?"
+        let layouts = LayoutSwitcher.ringLanguages().joined(separator: "/")
         let subject = "RuSwitcher \(ver) — \(L10n.contactSubject)"
         let body = "\n\n\n———\nRuSwitcher \(ver)\nmacOS \(os)\nLayouts: \(layouts)"
         if let s = Self.buildQueryURL("mailto:\(SettingsManager.contactEmail)",

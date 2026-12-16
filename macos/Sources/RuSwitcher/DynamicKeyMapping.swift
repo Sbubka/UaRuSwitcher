@@ -19,15 +19,15 @@ enum DynamicKeyMapping {
         return translateKeycode(keycode, layoutData: layoutData, shift: false)
     }
 
-    /// Проверяет, является ли keycode "буквой" в любой из двух раскладок
+    /// Проверяет, является ли keycode "буквой" в любой из раскладок круга
     static func isLetterKeycode(_ keycode: UInt16) -> Bool {
-        let settings = SettingsManager.shared
+        let ring = LayoutSwitcher.ring()
         let layouts = LayoutSwitcher.installedLayouts()
 
         // Пробуем с настроенными раскладками
         for layout in layouts {
             let id = LayoutSwitcher.sourceID(layout)
-            if id == settings.layout1ID || id == settings.layout2ID || settings.layout1ID.isEmpty {
+            if ring.contains(id) {
                 if characterForKeycode(keycode, layout: layout) != nil {
                     return true
                 }
@@ -79,27 +79,27 @@ enum DynamicKeyMapping {
 
     // MARK: - issue #33: пунктуация «сквозь раскладку» (Русская — ПК)
 
-    /// Пара «текущая → противоположная», та же резолюция, что у convertKeys.
-    private static func resolveCurrentPair() -> (source: TISInputSource, target: TISInputSource)? {
-        let settings = SettingsManager.shared
-        let layouts = LayoutSwitcher.installedLayouts()
-        let currentID = LayoutSwitcher.currentLayoutID()
-        let l1 = settings.layout1ID.isEmpty ? LayoutSwitcher.autoDetectID1(from: layouts) : settings.layout1ID
-        let l2 = settings.layout2ID.isEmpty ? LayoutSwitcher.autoDetectID2(from: layouts) : settings.layout2ID
-        let targetID = (currentID == l1) ? l2 : l1
-        guard let source = layouts.first(where: { LayoutSwitcher.sourceID($0) == currentID }),
-              let target = layouts.first(where: { LayoutSwitcher.sourceID($0) == targetID }) else { return nil }
-        return (source, target)
+    private static func sources(_ pair: LayoutPair?) -> (source: TISInputSource, target: TISInputSource)? {
+        guard let pair, let s = LayoutSwitcher.source(pair.sourceID),
+              let t = LayoutSwitcher.source(pair.targetID) else { return nil }
+        return (s, t)
     }
 
-    /// 3.5.0b: таблицы «клавиша → символ» текущей и противоположной раскладок пары
-    /// (keyCode 0…50 без Enter/Tab/Space, без shift и с shift). Для автозамены
-    /// (клавиши сокращения) и правок (соседняя клавиша, разделитель в числе).
-    /// nil — пара не определилась.
-    static func pairKeyTables() -> (current: [KeyStroke: Character], other: [KeyStroke: Character])? {
-        guard let pair = resolveCurrentPair(),
-              let cur = keyTable(pair.source), let oth = keyTable(pair.target) else { return nil }
-        return (cur, oth)
+    /// 3.5.0b: таблицы «клавиша → символ» текущей раскладки и остальных раскладок круга
+    /// (keyCode 0…50 без Enter/Tab/Space, без shift и с shift), вероятная цель первой. Для
+    /// автозамены (клавиши сокращения) и правок (соседняя клавиша, разделитель в числе).
+    static func ringKeyTables() -> (current: [KeyStroke: Character], others: [[KeyStroke: Character]])? {
+        let id = LayoutSwitcher.currentLayoutID()
+        guard let cur = LayoutSwitcher.source(id).flatMap(keyTable) else { return nil }
+        let others = LayoutSwitcher.targets(from: id).compactMap { LayoutSwitcher.source($0).flatMap(keyTable) }
+        return others.isEmpty ? nil : (cur, others)
+    }
+
+    /// Печатает ли раскладка все буквы текста: «привіт» русской не набрать.
+    static func canType(_ text: String, layoutID: String) -> Bool {
+        guard let table = LayoutSwitcher.source(layoutID).flatMap(keyTable) else { return false }
+        let letters = Set(table.values)
+        return text.allSatisfy { !$0.isLetter || letters.contains($0) }
     }
 
     private static func keyTable(_ source: TISInputSource) -> [KeyStroke: Character]? {
@@ -118,19 +118,14 @@ enum DynamicKeyMapping {
         return t
     }
 
-    /// Пара, ориентированная НА язык towardLang: target — раскладка этого языка из пары
-    /// настроек, source — противоположная. Для SmartConvert, где направление флипа
-    /// известно per-word и может не совпадать с «текущая → противоположная».
-    private static func resolvePair(towardLang: String) -> (source: TISInputSource, target: TISInputSource)? {
-        let settings = SettingsManager.shared
-        let layouts = LayoutSwitcher.installedLayouts()
-        let l1 = settings.layout1ID.isEmpty ? LayoutSwitcher.autoDetectID1(from: layouts) : settings.layout1ID
-        let l2 = settings.layout2ID.isEmpty ? LayoutSwitcher.autoDetectID2(from: layouts) : settings.layout2ID
-        guard let s1 = layouts.first(where: { LayoutSwitcher.sourceID($0) == l1 }),
-              let s2 = layouts.first(where: { LayoutSwitcher.sourceID($0) == l2 }) else { return nil }
-        let want = towardLang.lowercased().prefix(2)
-        if LayoutSwitcher.languageCode(s2)?.lowercased().prefix(2) == want { return (s1, s2) }
-        if LayoutSwitcher.languageCode(s1)?.lowercased().prefix(2) == want { return (s2, s1) }
+    /// Пара, ориентированная НА язык towardLang: target — раскладка этого языка. Для
+    /// SmartConvert, где направление флипа известно per-word и может быть обратным.
+    private static func oriented(_ pair: LayoutPair, towardLang: String) -> LayoutPair? {
+        let want = String(towardLang.lowercased().prefix(2))
+        if LayoutSwitcher.language(of: pair.targetID) == want { return pair }
+        if LayoutSwitcher.language(of: pair.sourceID) == want {
+            return LayoutPair(sourceID: pair.targetID, targetID: pair.sourceID)
+        }
         return nil
     }
 
@@ -153,23 +148,22 @@ enum DynamicKeyMapping {
         })
     }
 
-    /// Пунктуация «сквозь пару» в направлении текущая → противоположная (буферные пути:
-    /// конверсия выполняется ДО переключения раскладки, так что source = текущая).
-    static func punctThroughCurrentPair(_ s: String) -> String {
+    /// Пунктуация «сквозь пару» в направлении source → target. Буферные пути зовут её ДО
+    /// переключения раскладки.
+    static func punct(_ s: String, pair: LayoutPair?) -> String {
         guard !s.isEmpty, s.contains(where: { !$0.isLetter && !$0.isNumber }) else { return s }
-        guard let pair = resolveCurrentPair() else { return s }
-        return punctApply(s, map: buildMap(from: pair.source, to: pair.target))
+        guard let p = sources(pair) else { return s }
+        return punctApply(s, map: buildMap(from: p.source, to: p.target))
     }
 
     /// Пунктуация «сквозь пару» в явном направлении (флип SmartConvert к языку towardLang).
-    static func punctThroughPair(_ s: String, towardLang: String) -> String {
-        guard !s.isEmpty, s.contains(where: { !$0.isLetter && !$0.isNumber }) else { return s }
-        guard let pair = resolvePair(towardLang: towardLang) else { return s }
-        return punctApply(s, map: buildMap(from: pair.source, to: pair.target))
+    static func punct(_ s: String, pair: LayoutPair, towardLang: String) -> String {
+        guard let p = oriented(pair, towardLang: towardLang) else { return s }
+        return punct(s, pair: p)
     }
 
-    /// Конвертирует текст из текущей раскладки в целевую
-    static func convert(_ inputText: String) -> String {
+    /// Конвертирует текст из раскладки source в target
+    static func convert(_ inputText: String, pair: LayoutPair?) -> String {
         // LTR-текст в NFD (декомпозированные ё/й/умляуты — типично из Finder/PDF)
         // сначала прекомпозируем: иначе bail по комбинирующим знакам ниже отказал бы
         // там, где 2.7.0 конвертировал. RTL не нормализуем (никуд, см. normalizedForInsert).
@@ -182,22 +176,11 @@ enum DynamicKeyMapping {
             rslog("DynamicKeyMapping: combining marks in text — bail")
             return inputText
         }
-        let settings = SettingsManager.shared
-        let layouts = LayoutSwitcher.installedLayouts()
-        let currentID = LayoutSwitcher.currentLayoutID()
-
-        // Определяем source и target раскладки (авто-детект — общий с LayoutSwitcher)
-        let layout1ID = settings.layout1ID.isEmpty ? LayoutSwitcher.autoDetectID1(from: layouts) : settings.layout1ID
-        let layout2ID = settings.layout2ID.isEmpty ? LayoutSwitcher.autoDetectID2(from: layouts) : settings.layout2ID
-
-        guard let source = layouts.first(where: { LayoutSwitcher.sourceID($0) == currentID }),
-              let targetID = (currentID == layout1ID) ? layout2ID : layout1ID as String?,
-              let target = layouts.first(where: { LayoutSwitcher.sourceID($0) == targetID }) else {
-            // Статический EN↔RU фолбэк — только когда ОБА языка пары ПОЛОЖИТЕЛЬНО en/ru.
-            // Нерезолвящийся ID (настроенный, но удалённый из системы иврит — installedLayouts
-            // отдаёт только включённые источники!) — это НЕ «пара без иврита»: фолбэк
+        guard let (source, target) = sources(pair) else {
+            // Статический EN↔RU фолбэк — только когда языки круга ПОЛОЖИТЕЛЬНО en и ru.
+            // Настроенный, но удалённый из системы источник — это НЕ «пара без иврита»: фолбэк
             // подменил бы целевой язык (ревью-находка, раунд 2). Честный отказ.
-            guard pairIsStaticSafe(layouts: layouts, id1: layout1ID, id2: layout2ID) else {
+            guard ringIsStaticSafe() else {
                 rslog("DynamicKeyMapping: pair unresolved and not en/ru — no static fallback")
                 return inputText
             }
@@ -208,7 +191,7 @@ enum DynamicKeyMapping {
         let map = buildMap(from: source, to: target)
 
         if map.isEmpty {
-            guard pairIsStaticSafe(layouts: layouts, id1: layout1ID, id2: layout2ID) else {
+            guard ringIsStaticSafe() else {
                 rslog("DynamicKeyMapping: empty map, pair not en/ru — no static fallback")
                 return inputText
             }
@@ -219,27 +202,11 @@ enum DynamicKeyMapping {
         return String(text.map { map[$0] ?? $0 })
     }
 
-    /// Source/target раскладки текущей пары (source = активная, target = противоположная).
-    /// nil — если пара не разрешилась (настроен, но удалён из системы источник и т.п.).
-    private static func currentPairSources() -> (source: TISInputSource, target: TISInputSource)? {
-        let settings = SettingsManager.shared
-        let layouts = LayoutSwitcher.installedLayouts()
-        let currentID = LayoutSwitcher.currentLayoutID()
-        let layout1ID = settings.layout1ID.isEmpty ? LayoutSwitcher.autoDetectID1(from: layouts) : settings.layout1ID
-        let layout2ID = settings.layout2ID.isEmpty ? LayoutSwitcher.autoDetectID2(from: layouts) : settings.layout2ID
-        guard let source = layouts.first(where: { LayoutSwitcher.sourceID($0) == currentID }),
-              let targetID = (currentID == layout1ID) ? layout2ID : layout1ID as String?,
-              let target = layouts.first(where: { LayoutSwitcher.sourceID($0) == targetID }) else {
-            return nil
-        }
-        return (source, target)
-    }
-
     /// Двунаправленная карта пары: source→target И target→source слиты в одну. Латиница и
     /// кириллица — непересекающиеся ключи; на ОБЩИХ клавишах-знаках (напр. «.» = «ю» в одну
     /// сторону и «/» в другую) предпочитаем БУКВУ — флип в письменность важнее знака.
-    private static func bidirectionalMap() -> [Character: Character]? {
-        guard let (source, target) = currentPairSources() else { return nil }
+    private static func bidirectionalMap(_ pair: LayoutPair?) -> [Character: Character]? {
+        guard let (source, target) = sources(pair) else { return nil }
         let forward = buildMap(from: source, to: target)
         let backward = buildMap(from: target, to: source)
         if forward.isEmpty && backward.isEmpty { return nil }
@@ -258,21 +225,17 @@ enum DynamicKeyMapping {
     /// эквивалент другой раскладки, независимо от активной раскладки. Латиница→кириллица И
     /// кириллица→латиница за один проход (лечит mixed «ghtlkj d ьшчув»→«продолжение в …»).
     /// Комбинирующие знаки не трогаем (как в convert). Фолбэк — статическая пара en/ru.
-    static func convertBidirectional(_ inputText: String) -> String {
+    static func convertBidirectional(_ inputText: String, pair: LayoutPair?) -> String {
         let text = TextConverter.containsRTL(inputText)
             ? inputText : inputText.precomposedStringWithCanonicalMapping
         if text.unicodeScalars.contains(where: { $0.properties.generalCategory == .nonspacingMark }) {
             return inputText
         }
-        if let map = bidirectionalMap(), !map.isEmpty {
+        if let map = bidirectionalMap(pair), !map.isEmpty {
             return String(text.map { map[$0] ?? $0 })
         }
         // Фолбэк: пара en/ru статической таблицей (обе стороны, буква уже побеждает — старт с enToRu).
-        let settings = SettingsManager.shared
-        let layouts = LayoutSwitcher.installedLayouts()
-        let l1 = settings.layout1ID.isEmpty ? LayoutSwitcher.autoDetectID1(from: layouts) : settings.layout1ID
-        let l2 = settings.layout2ID.isEmpty ? LayoutSwitcher.autoDetectID2(from: layouts) : settings.layout2ID
-        guard pairIsStaticSafe(layouts: layouts, id1: l1, id2: l2) else { return inputText }
+        guard ringIsStaticSafe() else { return inputText }
         var map = KeyMapping.enToRu
         for (k, v) in KeyMapping.ruToEn where map[k] == nil { map[k] = v }
         return String(text.map { map[$0] ?? $0 })
@@ -284,21 +247,16 @@ enum DynamicKeyMapping {
         mapCache.removeAll()
     }
 
-    /// Статический EN↔RU фолбэк уместен, только когда оба языка пары положительно
-    /// определены как en/ru. Из неудачи резолва ID «безопасность» не выводится.
-    private static func pairIsStaticSafe(layouts: [TISInputSource], id1: String, id2: String) -> Bool {
-        let langs: [String] = [id1, id2].compactMap { id in
-            guard let src = layouts.first(where: { LayoutSwitcher.sourceID($0) == id }),
-                  let lang = LayoutSwitcher.languageCode(src) else { return nil }
-            return String(lang.lowercased().prefix(2))
-        }
-        return langs.count == 2 && langs.allSatisfy { $0 == "en" || $0 == "ru" }
+    /// Статический EN↔RU фолбэк уместен, только когда круг — это ровно en и ru.
+    /// Из неудачи резолва ID «безопасность» не выводится.
+    private static func ringIsStaticSafe() -> Bool {
+        LayoutSwitcher.ringLanguages().sorted() == ["en", "ru"]
     }
 
     /// Конвертирует набранные keycodes в строки исходной и целевой раскладок —
     /// для движка перепечатки (не читаем поле, не трогаем буфер обмена).
     /// nil — если раскладки не определились (тогда вызывающий падает на clipboard).
-    static func convertKeys(_ keys: [TypedKey]) -> (original: String, converted: String)? {
+    static func convertKeys(_ keys: [TypedKey], pair: LayoutPair?) -> (original: String, converted: String)? {
         guard !keys.isEmpty else { return nil }
         // Удалёнка: символы проброшены через Screen Sharing (keyCode 0 + char). Конвертируем
         // по самому символу — направление RU↔EN определяет KeyMapping.convert по скрипту
@@ -308,15 +266,7 @@ enum DynamicKeyMapping {
             let original = String(keys.compactMap { $0.char })
             return (original, KeyMapping.convert(original))
         }
-        let settings = SettingsManager.shared
-        let layouts = LayoutSwitcher.installedLayouts()
-        let currentID = LayoutSwitcher.currentLayoutID()
-        let layout1ID = settings.layout1ID.isEmpty ? LayoutSwitcher.autoDetectID1(from: layouts) : settings.layout1ID
-        let layout2ID = settings.layout2ID.isEmpty ? LayoutSwitcher.autoDetectID2(from: layouts) : settings.layout2ID
-
-        guard let source = layouts.first(where: { LayoutSwitcher.sourceID($0) == currentID }),
-              let targetID = (currentID == layout1ID) ? layout2ID : layout1ID as String?,
-              let target = layouts.first(where: { LayoutSwitcher.sourceID($0) == targetID }),
+        guard let (source, target) = sources(pair),
               let sourceData = layoutDataForSource(source),
               let targetData = layoutDataForSource(target) else {
             return nil
@@ -332,6 +282,37 @@ enum DynamicKeyMapping {
             converted.append(tc)
         }
         return (original, converted)
+    }
+
+    /// Что на самом деле стоит в поле после клавиш keys и spaces пробелов. Отличается от
+    /// «клавиша = символ» на раскладках с мёртвыми клавишами (U.S. International: ' " ` ~ ^):
+    /// «'» + пробел даёт один «'», «'» + «e» — «é». Украинские «є» и «'» стоят ровно там
+    /// («має» = vf'), и стирание по числу клавиш съедало бы символ перед словом. Мёртвая
+    /// клавиша в конце ещё не дописана, но в поле уже видна и стирается одним Backspace.
+    /// nil — раскладка не определилась или текст проброшен удалёнкой.
+    static func screenText(_ keys: [TypedKey], spaces: Int, layoutID: String) -> String? {
+        guard !keys.contains(where: { $0.char != nil }),
+              let data = LayoutSwitcher.source(layoutID).flatMap(layoutDataForSource) else { return nil }
+        let space = TypedKey(keyCode: KC.space, shift: false, caps: false)
+        var out = "", dead: UInt32 = 0, pending = false
+        for k in keys + Array(repeating: space, count: spaces) {
+            var mods: UInt32 = k.shift ? (UInt32(shiftKey >> 8) & 0xFF) : 0
+            if k.caps { mods |= UInt32(alphaLock >> 8) & 0xFF }
+            var chars = [UniChar](repeating: 0, count: 8)
+            var length = 0
+            let r = data.withUnsafeBytes { raw -> OSStatus in
+                guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UCKeyboardLayout.self) else { return -1 }
+                return UCKeyTranslate(ptr, k.keyCode, UInt16(kUCKeyActionDown), mods, UInt32(LMGetKbdType()),
+                                      0, &dead, chars.count, &length, &chars)
+            }
+            guard r == noErr else { return nil }
+            out += String(utf16CodeUnits: chars, count: length)
+            pending = length == 0 && dead != 0   // после вывода символа dead не обнуляется
+        }
+        if pending, let last = keys.last, let ch = translateKeycode(last.keyCode, layoutData: data, shift: last.shift, caps: last.caps) {
+            out.append(ch)
+        }
+        return out
     }
 
     /// issue #24: восстанавливает как-НАБРАННУЮ строку из буфера строки (буквы → символ ТЕКУЩЕЙ

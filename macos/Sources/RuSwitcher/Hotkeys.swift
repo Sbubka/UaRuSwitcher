@@ -13,8 +13,10 @@ struct HotkeySetting: Equatable {
 
     var isCombo: Bool { key.contains("+") }
     /// Сторону (левая/правая) различаем только у одиночных модификаторов с парой клавиш:
-    /// у комбо сторона не приходит во флагах, а Fn один.
-    var hasSides: Bool { !isCombo && key != "fn" }
+    /// у комбо сторона не приходит во флагах, а Fn и Home по одной.
+    var hasSides: Bool { !isCombo && key != "fn" && !isHome }
+    /// Обычная клавиша, а не модификатор: только для триггера, без двойного тапа.
+    var isHome: Bool { key == "home" }
 
     /// Одно нажатие запустило бы оба хоткея: та же клавиша и пересекающиеся стороны.
     func overlaps(_ other: HotkeySetting) -> Bool {
@@ -37,6 +39,8 @@ struct TriggerConfig {
         /// посторонних → отпущены все без клавиш между. Сторона (left/right) не важна.
         case combo(CGEventFlags, CGEventFlags)
         case capsLock
+        /// Home: ловится по keyDown и до приложения не доходит (KeyboardMonitor.holdConvertKey).
+        case home
     }
     let kind: Kind
     let rightOnly: Bool
@@ -54,7 +58,7 @@ struct TriggerConfig {
         switch kind {
         case let .modifier(mask, _, _): return mask.contains(.maskSecondaryFn)
         case let .combo(a, b): return a.contains(.maskSecondaryFn) || b.contains(.maskSecondaryFn)
-        case .capsLock: return false
+        case .capsLock, .home: return false
         }
     }
 
@@ -62,6 +66,8 @@ struct TriggerConfig {
     var releaseModifiers: CGEventFlags { usesFn ? TriggerConfig.pressModifiers : TriggerConfig.allModifiers }
 
     var isCapsLock: Bool { if case .capsLock = kind { return true } else { return false } }
+
+    var isHome: Bool { if case .home = kind { return true } else { return false } }
 
     /// Кейкоды модификатора, тап которых считается (сторона: любая / левая / правая).
     func accepted(left: UInt16, right: UInt16) -> Set<UInt16> {
@@ -115,6 +121,7 @@ struct TriggerConfig {
         // ТЕХДОЛГ: нативный Caps Lock убран из UI (нестабилен — HID-дебаунс/тоггл,
         // нужен HID-драйвер уровня Karabiner). Код consume-пути оставлен на будущее.
         case "capsLock": kind = .capsLock
+        case "home":     kind = .home
         default:        kind = .modifier(mask: .maskAlternate, left: KC.leftOption, right: KC.rightOption)
         }
         return TriggerConfig(kind: kind, rightOnly: rightOnly, doubleTap: doubleTap, leftOnly: leftOnly)
@@ -150,7 +157,7 @@ struct TapDetector {
         let release = config.releaseModifiers
         var tapped = false
         switch config.kind {
-        case .capsLock:
+        case .capsLock, .home:
             return false
         case let .modifier(mask, left, right):
             let accepted = config.accepted(left: left, right: right)

@@ -18,11 +18,35 @@ final class TextConverter {
     nonisolated private let injectQueue = DispatchQueue(label: "com.ruswitcher.inject", qos: .userInteractive)
 
     // Состояние движка перепечатки (буфер нажатий → юникод-вставка)
-    private var lastOriginal = ""
-    private var lastConverted = ""
+    /// Круг вариантов последней замены и где мы в нём: в поле стоит steps[position].
+    private var steps: [CycleStep] = []
+    private var position = 0
     private var lastWasBuffer = false
-    /// 3.5.0b: откат последней замены меняет раскладку (конверсия) или нет (автозамена, правка).
-    private(set) var lastUndoSwitchesLayout = true
+
+    /// Раскладка того, что сейчас стоит в поле после convert/reconvert. nil — не менять
+    /// (автозамена и правки текста раскладку не трогают).
+    var layoutOnScreen: String? { steps.indices.contains(position) ? steps[position].layoutID : nil }
+    /// Нажатия вернули текст к тому, как он был набран.
+    private(set) var isBackToTyped = false
+    /// Вариантов больше двух: после возврата к набранному круг ещё может продолжиться.
+    var hasLongCycle: Bool { steps.count > 2 }
+
+    private var textOnScreen: String { steps.indices.contains(position) ? steps[position].text : "" }
+    private var typedIndex = 0
+
+    private func setSteps(_ new: [CycleStep], position p: Int, typed: Int) {
+        steps = new
+        position = p
+        typedIndex = typed
+        isBackToTyped = false
+    }
+
+    /// Следующий вариант круга.
+    private var nextPosition: Int { (position + 1) % max(steps.count, 1) }
+    private func advance() {
+        position = nextPosition
+        isBackToTyped = position == typedIndex
+    }
 
     /// 3.5.0b (ревью C1): приостановка event tap на время путей, которые шлют клавиши
     /// (Cmd+C, Shift+Cmd+←, Cmd+A) с главного потока и ждут результата в usleep. Активный tap
@@ -112,14 +136,15 @@ final class TextConverter {
     /// юникод-вставку — без буфера обмена и без выделения (работает в Atom/Electron).
     /// Падает на clipboard-движок, если буфера нет (текст выделен мышью) или
     /// раскладки не определились.
-    /// passthroughSuffix (issue #15): прилипшая к слову пунктуация — стирается вместе со
-    /// словом и возвращается в поле как есть, БЕЗ кейкод-конверсии (',' EN ↔ 'б' RU).
-    /// typedSuffix (issue #33): суффикс КАК НАБРАН, если passthroughSuffix уже
-    /// сконвертирован («?»→«,» на Русской — ПК) — для честного отката реконвертом.
-    /// Пустой typedSuffix означает «совпадает с passthroughSuffix».
+    /// targets — раскладки круга, лучшая первой; в поле встаёт первый вариант, остальные
+    /// перебирает reconvert.
+    /// typedSuffix (issue #15) — прилипшая к слову пунктуация: стирается вместе со словом и
+    /// возвращается без кейкод-конверсии (',' EN ↔ 'б' RU), только знак→знак (#33).
+    /// auto — замену сделала программа: следующее нажатие сразу вернёт набранное.
+    /// fix — правка готового варианта (две заглавные, 3.5.0b), nil — без правки.
     func convert(wordKeys: [TypedKey], prevWordKeys: [TypedKey], boundaryCount: Int,
-                 passthroughSuffix: String = "", typedSuffix: String = "",
-                 convertedOverride: String? = nil) -> Bool {
+                 targets: [String], typedSuffix: [TypedKey] = [], auto: Bool = false,
+                 fix: (_ converted: String, _ layoutID: String) -> String? = { _, _ in nil }) -> Bool {
         let keys: [TypedKey]
         let trailingSpaces: Int
         if !wordKeys.isEmpty {
@@ -131,10 +156,24 @@ final class TextConverter {
             return convertViaClipboard(wordLength: 0, prevWordLength: 0, boundaryCount: 0)
         }
 
-        guard let pair = DynamicKeyMapping.convertKeys(keys) else {
+        let current = LayoutSwitcher.currentLayoutID()
+        let spaces = String(repeating: " ", count: trailingSpaces)
+        // Проброшенный удалёнкой текст конвертится по символам, без таблиц раскладок: вариант один.
+        let forwarded = keys.allSatisfy { $0.char != nil }
+        var variants: [CycleStep] = []
+        var typed = ""
+        for id in forwarded ? Array(targets.prefix(1)) : targets {
+            let direction = LayoutPair(sourceID: current, targetID: id)
+            guard let pair = DynamicKeyMapping.convertKeys(keys, pair: direction) else { continue }
+            let suffix = typedSuffix.isEmpty ? "" : (DynamicKeyMapping.convertKeys(typedSuffix, pair: direction)?.original ?? "")
+            typed = pair.original + suffix
+            let tail = forwarded ? suffix : DynamicKeyMapping.punct(suffix, pair: direction)
+            variants.append(CycleStep(text: (fix(pair.converted, id) ?? pair.converted) + tail + spaces, layoutID: id))
+        }
+        guard let best = variants.first else {
             // Clipboard-путь про суффикс не знает (селекция посчиталась бы неверно) —
             // точность важнее полноты: с суффиксом тихо отказываемся.
-            guard passthroughSuffix.isEmpty else {
+            guard typedSuffix.isEmpty else {
                 rslog("buffer convert: suffix + unresolved layouts — bail")
                 return false
             }
@@ -142,39 +181,38 @@ final class TextConverter {
             return convertViaClipboard(wordLength: wordKeys.count, prevWordLength: prevWordKeys.count, boundaryCount: boundaryCount)
         }
 
-        // 3.5.0b: ядро с исправленными двумя заглавными («RJulf» → «Когда», а не «КОгда»).
-        let converted = convertedOverride ?? pair.converted
-
         guard !isConverting else { return false }
         isConverting = true
 
-        let spaces = String(repeating: " ", count: trailingSpaces)
-        // issue #33 (скептик, HIGH): в lastOriginal — суффикс КАК НАБРАН, иначе реконверт
-        // после «tkrb?»→«елки,» восстанавливал бы «tkrb,» вместо «tkrb?».
-        let originalSuffix = typedSuffix.isEmpty ? passthroughSuffix : typedSuffix
-        let onScreen = pair.original + originalSuffix + spaces
+        // Стираем то, что реально стоит в поле: с мёртвыми клавишами это не «клавиша = символ».
+        let onScreen = DynamicKeyMapping.screenText(keys + typedSuffix, spaces: trailingSpaces, layoutID: current)
+            ?? typed + spaces
         // #47: подсказка адресной строки за словом — первый Backspace снимет её, а не букву.
         let probe = completionProbe(onScreen)
         let completion = probe.follows
         let clearAhead = !completion && addressBarCaretAtEnd()
-        let bsCount = keys.count + passthroughSuffix.count + trailingSpaces + (completion ? 1 : 0)
-        let insert = converted + passthroughSuffix + spaces
-        lastOriginal = onScreen
-        lastConverted = converted + passthroughSuffix + spaces
+        let bsCount = onScreen.count + (completion ? 1 : 0)
+        let original = CycleStep(text: onScreen, layoutID: current)
+        let rest = Array(variants.dropFirst())
+        if auto { setSteps([best, original] + rest, position: 0, typed: 1) }
+        else { setSteps([original, best] + rest, position: 1, typed: 0) }
         lastWasBuffer = true
-        lastUndoSwitchesLayout = true
-        rslog("buffer convert: \(keys.count) keys (+\(passthroughSuffix.count) punct, +\(trailingSpaces) sp\(completion ? ", +1 completion" : "")\(clearAhead ? ", +fwd" : "")) \(probe.info)")
+        rslog("buffer convert: \(keys.count) keys (+\(typedSuffix.count) punct, +\(trailingSpaces) sp\(completion ? ", +1 completion" : "")\(clearAhead ? ", +fwd" : "")) bs=\(bsCount) variants=\(variants.count) \(probe.info)")
+        replaceOnScreen(count: bsCount, with: best.text, completion: completion, clearAhead: clearAhead, pause: 8_000)
+        return true
+    }
 
-        let bySelection = !completion && !clearAhead && eraseBySelection(count: bsCount, insert: insert)
-        // Инжект — вне main, чтобы usleep не голодал event tap.
+    /// Стереть count символов и впечатать text. Инжект — вне main, чтобы usleep не голодал
+    /// event tap. Порядок гарантирован очередью HID, пауза — короткий зазор стирание→вставка.
+    private func replaceOnScreen(count: Int, with text: String, completion: Bool, clearAhead: Bool, pause: UInt32) {
+        let bySelection = !completion && !clearAhead && eraseBySelection(count: count, insert: text)
         injectQueue.async { [weak self] in
             guard let self else { return }
-            self.erase(bsCount, bySelection: bySelection, clearAhead: clearAhead)
-            usleep(8_000)   // короткий зазор стирание→вставка: порядок и так гарантирован очередью HID
-            self.insertText(insert)
+            self.erase(count, bySelection: bySelection, clearAhead: clearAhead)
+            usleep(pause)
+            self.insertText(text)
             Task { @MainActor in self.isConverting = false }
         }
-        return true
     }
 
     /// 3.5.0b: заменить хвост поля — стереть deleteCount символов и вставить insert.
@@ -204,10 +242,8 @@ final class TextConverter {
         }
         isConverting = true
         if let orig = undoOriginal {
-            lastOriginal = orig
-            lastConverted = insert
+            setSteps([CycleStep(text: insert, layoutID: nil), CycleStep(text: orig, layoutID: nil)], position: 0, typed: 1)
             lastWasBuffer = true
-            lastUndoSwitchesLayout = false
         } else {
             clearState()
         }
@@ -439,27 +475,25 @@ final class TextConverter {
     /// issue #24 (терминал): конвертирует всю набранную строку по БУФЕРУ нажатий — backspace на
     /// длину строки + перепечатка сконвертированного. Без OS-выделения (работает в терминалах и
     /// для иврита). Только для свежей непрерывной строки (буфер сбрасывается на пунктуации/Enter/
-    /// сдвиге курсора → вызывающий откатывается на последнее слово). Реконверт — через lastOriginal.
+    /// сдвиге курсора → вызывающий откатывается на последнее слово). Реконверт — по кругу вариантов.
     func convertLineBuffer(_ lineKeys: [TypedKey]) -> Bool {
         guard !isConverting, !lineKeys.isEmpty else { return false }
         guard let original = DynamicKeyMapping.lineString(from: lineKeys), !original.isEmpty else { return false }
         let s = SettingsManager.shared
-        let converted = s.convertByText ? DynamicKeyMapping.convertBidirectional(original)
-                      : s.smartConversion ? SmartConvert.selection(original)
-                      : DynamicKeyMapping.convert(original)
-        guard converted != original else { return false }   // строка уже верная — no-op
+        let mode: LayoutCycle.TextMode = s.convertByText ? .byText : (s.smartConversion ? .smart(forceSingle: false) : .plain)
+        let variants = LayoutCycle.textSteps(original, mode: mode, current: LayoutSwitcher.currentLayoutID())
+        guard variants.count > 1 else { return false }   // строка уже верная — no-op
         isConverting = true
         lastWasBuffer = true
-        lastUndoSwitchesLayout = true   // ревью I3: откат конверсии меняет раскладку
-        lastOriginal = original
-        lastConverted = converted
+        setSteps(variants, position: 1, typed: 0)
+        rslog("line convert (terminal buffer): \(original.count)→\(textOnScreen.count) chars")
+        let text = textOnScreen
         let bsCount = original.count
-        rslog("line convert (terminal buffer): \(original.count)→\(converted.count) chars")
         injectQueue.async { [weak self] in
             guard let self else { return }
             self.backspace(bsCount)
             usleep(8_000)   // короткий зазор стирание→вставка: порядок и так гарантирован очередью HID
-            self.insertText(converted)
+            self.insertText(text)
             Task { @MainActor in self.isConverting = false }
         }
         return true
@@ -576,7 +610,7 @@ final class TextConverter {
     }
 
     private func changeCaseWord(_ keys: [TypedKey]) -> Bool {
-        guard let pair = DynamicKeyMapping.convertKeys(keys),
+        guard let pair = DynamicKeyMapping.convertKeys(keys, pair: LayoutSwitcher.currentPair()),
               !pair.original.isEmpty, pair.original.contains(where: { $0.isLetter }) else { return false }
         return cycleCaseByBuffer(pair.original)
     }
@@ -659,8 +693,6 @@ final class TextConverter {
     private func convertSpotlightImpl() -> Bool {
         guard !isConverting else { return false }
         isConverting = true
-        lastWasBuffer = false
-        lastUndoSwitchesLayout = true   // ревью I3: откат конверсии меняет раскладку
         let pasteboard = NSPasteboard.general
         cancelClipboardRestore()
         // issue #16 (skeptic): НЕ пере-снимаем буфер, если восстановление уже отложено —
@@ -685,13 +717,20 @@ final class TextConverter {
             return false
         }
 
-        // 2. Конверсия (char-level, авто-направление).
-        let converted = TextConverter.normalizedForInsert(DynamicKeyMapping.convert(text))
-        guard converted != text else {
-            rslog("spotlight convert: no-op — bail")
-            simKey(keyCode: KC.right, flags: [])
-            return false
+        // 2. Следующий вариант круга, если в поле наш прошлый результат; иначе новый круг.
+        if !lastWasBuffer, steps.count > 1, text == textOnScreen {
+            advance()
+        } else {
+            let variants = LayoutCycle.textSteps(text, mode: .plain, current: LayoutSwitcher.currentLayoutID())
+            guard variants.count > 1 else {
+                rslog("spotlight convert: no-op — bail")
+                simKey(keyCode: KC.right, flags: [])
+                return false
+            }
+            setSteps(variants, position: 1, typed: 0)
         }
+        lastWasBuffer = false
+        let converted = textOnScreen
 
         // 3. Заменить выделение вставкой (Cmd+A → Cmd+V) — без Backspace.
         simKey(keyCode: KC.letterA, flags: .maskCommand)
@@ -714,11 +753,11 @@ final class TextConverter {
     /// стоит после слова + `boundaryCount` пробелов; уходим за пробелы, выделяем слово,
     /// заменяем, возвращаем курсор. Clipboard не нужен (печать поверх выделения, без Cmd+V).
     @MainActor
-    func convertSpotlightWord(converted: String, boundaryCount: Int) -> Bool {
+    func convertSpotlightWord(converted: String, layoutID: String, boundaryCount: Int) -> Bool {
         guard !isConverting, !converted.isEmpty else { return false }
         isConverting = true
         lastWasBuffer = false   // реконверт авто-слова в Spotlight не поддерживаем
-        lastUndoSwitchesLayout = true   // ревью I3: откат конверсии меняет раскладку
+        setSteps([CycleStep(text: converted, layoutID: layoutID)], position: 0, typed: -1)
         rslog("spotlight auto: word-select replace (bc=\(boundaryCount))")
         injectQueue.async { [weak self] in
             guard let self else { return }
@@ -734,30 +773,22 @@ final class TextConverter {
         return true
     }
 
-    /// Повторная конвертация (второй триггер) — на тот движок, которым делали последнюю.
+    /// Следующий вариант круга (повторный триггер) — на тот движок, которым делали последнюю.
     func reconvert() -> Bool {
         guard !isConverting else { return false }
-        if lastWasBuffer {
-            guard !lastConverted.isEmpty else { return false }
-            isConverting = true
-            // #47: адресная строка дописала подсказку и к вставленному слову.
-            let completion = inlineCompletionFollows(lastConverted)
-            let clearAhead = !completion && addressBarCaretAtEnd()
-            rslog("buffer reconvert\(completion ? " (+1 completion)" : "")\(clearAhead ? " (+fwd)" : "")")
-            let bsCount = lastConverted.count + (completion ? 1 : 0)
-            let insert = lastOriginal
-            let tmp = lastOriginal; lastOriginal = lastConverted; lastConverted = tmp
-            let bySelection = !completion && !clearAhead && eraseBySelection(count: bsCount, insert: insert)
-            injectQueue.async { [weak self] in
-                guard let self else { return }
-                self.erase(bsCount, bySelection: bySelection, clearAhead: clearAhead)
-                usleep(20_000)
-                self.insertText(insert)
-                Task { @MainActor in self.isConverting = false }
-            }
-            return true
-        }
-        return reconvertViaClipboard()
+        guard lastWasBuffer else { return reconvertViaClipboard() }
+        guard steps.count > 1, !textOnScreen.isEmpty else { return false }
+        let shown = textOnScreen
+        advance()
+        rslog("buffer reconvert: variant \(position + 1)/\(steps.count)")
+        // «мова» в русской и украинской одинакова — меняется только раскладка.
+        guard textOnScreen != shown else { return true }
+        isConverting = true
+        // #47: адресная строка дописала подсказку и к вставленному слову.
+        let completion = inlineCompletionFollows(shown)
+        replaceOnScreen(count: shown.count + (completion ? 1 : 0), with: textOnScreen, completion: completion,
+                        clearAhead: !completion && addressBarCaretAtEnd(), pause: 20_000)
+        return true
     }
 
     /// Конвертация через буфер обмена (фолбэк: выделенный мышью текст и т.п.).
@@ -773,7 +804,6 @@ final class TextConverter {
         }
         isConverting = true
         lastWasBuffer = false
-        lastUndoSwitchesLayout = true   // ревью I3: откат конверсии меняет раскладку
         defer { isConverting = false }
 
         let editable = isFocusedElementEditable()
@@ -799,36 +829,29 @@ final class TextConverter {
             // issue #22: A «по тексту» (тотальный флип) → B «умная» по-словная (по умолч.) →
             // классика (одностороннее по раскладке, если умная выключена).
             let s = SettingsManager.shared
-            var converted = TextConverter.normalizedForInsert(
-                s.convertByText ? DynamicKeyMapping.convertBidirectional(text)
-                : s.smartConversion ? SmartConvert.selection(text)
-                : DynamicKeyMapping.convert(text))
             // #46: «умная» не трогает верное слово, но одно слово человек выделил сам — переводим.
             // Перевод строки в тексте значит, что выделения не было: редактор на Cmd+C скопировал
             // всю строку. Без букв (3.14, $100) и вне текстового поля переводить нечего.
-            if converted == text, !wholeLine, s.smartConversion, !s.convertByText,
-               text.contains(where: { $0.isLetter }), !text.contains(where: { $0.isNewline }),
-               !text.trimmingCharacters(in: .whitespaces).contains(where: { $0.isWhitespace }),
-               editable || focusedRole() == nil {
-                converted = TextConverter.normalizedForInsert(DynamicKeyMapping.convertBidirectional(text))
-            }
+            let single = !wholeLine && text.contains(where: { $0.isLetter }) && !text.contains(where: { $0.isNewline })
+                && !text.trimmingCharacters(in: .whitespaces).contains(where: { $0.isWhitespace })
+                && (editable || focusedRole() == nil)
+            let mode: LayoutCycle.TextMode = s.convertByText ? .byText
+                : (s.smartConversion ? .smart(forceSingle: single) : .plain)
+            let variants = LayoutCycle.textSteps(text, mode: mode, current: LayoutSwitcher.currentLayoutID())
             // Конверсия не изменила текст (пара не разрешилась / комбинирующие знаки —
             // см. bail'ы в DynamicKeyMapping) — не гоняем вставку впустую.
-            if converted == text {
+            guard variants.count > 1 else {
                 rslog("convert: no-op conversion — bail")
                 return false
             }
+            setSteps(variants, position: 1, typed: 0)
+            let converted = textOnScreen
             pasteText(converted, pasteboard: pasteboard)
             // Курсор остаётся в конце вставленного текста — не пере-выделяем,
             // чтобы следующий ввод не затёр результат. Для reconvert используется
             // унифицированный путь через selectBack(lastConvertedCount).
             lastConvertedCount = converted.count
             lastBoundaryCount = 0
-            // issue #22: сохраняем пару до/после — реконверт восстанавливает ТОЧНО,
-            // а не пере-конвертирует (умный/тотальный флип односторонней convert не
-            // инвертируется, особенно смешанный результат).
-            lastOriginal = text
-            lastConverted = converted
             // RTL: реконверт этого результата шёл бы стрелочной селекцией, а стрелки
             // двигают каретку ВИЗУАЛЬНО — в RTL выделился бы не тот диапазон и
             // конверсия заменила бы чужой текст (ревью-находка). Помечаем, чтобы
@@ -843,8 +866,7 @@ final class TextConverter {
         // логически вперёд: выделили бы не то и заменили чужой текст. Точность
         // важнее полноты — отказ (буферный движок ивриту не нужен только при
         // выделении мышью, а это Попытка 1 выше).
-        if let l = LayoutSwitcher.currentAndOppositeLanguage(),
-           LayoutDetector.isHebrew(l.current) || LayoutDetector.isHebrew(l.opposite) {
+        if LayoutSwitcher.ringHasHebrew() {
             rslog("convert: hebrew pair — count-based clipboard path unsafe, bail")
             return false
         }
@@ -879,18 +901,22 @@ final class TextConverter {
         rslog("convert: word len=\(text.count)")
         // Счётчиковый путь — одно последнее слово; направление по раскладке (как раньше),
         // либо тотальный флип при тумблере «по тексту» (A). Умный путь — только для выделения.
-        let converted = TextConverter.normalizedForInsert(
-            SettingsManager.shared.convertByText
-                ? DynamicKeyMapping.convertBidirectional(text)
-                : DynamicKeyMapping.convert(text))
+        let variants = LayoutCycle.textSteps(text, mode: SettingsManager.shared.convertByText ? .byText : .plain,
+                                             current: LayoutSwitcher.currentLayoutID())
+        guard variants.count > 1 else {
+            rslog("convert: no-op conversion — bail")
+            simKey(keyCode: KC.right, flags: [])
+            moveRight(usedBoundary)
+            return false
+        }
+        setSteps(variants, position: 1, typed: 0)
+        let converted = textOnScreen
         pasteText(converted, pasteboard: pasteboard)
 
         moveRight(usedBoundary)
 
         lastConvertedCount = converted.count
         lastBoundaryCount = usedBoundary
-        lastOriginal = text          // issue #22: точное восстановление в reconvert
-        lastConverted = converted
         // Симметрично Попытке 1: актуализируем флаг, чтобы прошлое RTL-выделение
         // не блокировало реконверт свежей LTR-конверсии (залипший флаг).
         lastClipboardRTL = TextConverter.containsRTL(text) || TextConverter.containsRTL(converted)
@@ -911,6 +937,10 @@ final class TextConverter {
 
         rslog("reconvert: lastCount=\(lastConvertedCount) boundary=\(lastBoundaryCount)")
         guard lastConvertedCount > 0 else { return false }
+        if steps.count > 1, steps[nextPosition].text == textOnScreen {   // текст тот же, меняется раскладка
+            advance()
+            return true
+        }
         // RTL-результат: стрелочная селекция в RTL выделит не тот диапазон (см. convert).
         guard !lastClipboardRTL else {
             rslog("reconvert: RTL selection — arrow-based path unsafe, bail")
@@ -937,18 +967,24 @@ final class TextConverter {
             return false
         }
 
-        // issue #22: если выделенное совпадает с прошлым результатом — ВОССТАНАВЛИВАЕМ
-        // исходник точно (умный/тотальный флип односторонней convert не инвертируется).
-        // Иначе (текст изменился) — безопасный фолбэк на обычную одностороннюю конверсию.
-        let converted: String
-        if text == lastConverted, !lastOriginal.isEmpty {
-            converted = lastOriginal
-            let tmp = lastOriginal; lastOriginal = lastConverted; lastConverted = tmp   // toggle
-            rslog("reconvert: restored original (len=\(converted.count))")
+        // issue #22: если выделенное совпадает с прошлым результатом — ставим следующий вариант
+        // круга, исходник при этом возвращается ТОЧНО (умный/тотальный флип односторонней
+        // convert не инвертируется). Текст изменился — новый круг по текущей раскладке.
+        if text == textOnScreen, steps.count > 1 {
+            advance()
+            rslog("reconvert: variant \(position + 1)/\(steps.count)")
         } else {
-            converted = TextConverter.normalizedForInsert(DynamicKeyMapping.convert(text))
-            rslog("reconvert: len=\(text.count) → converting (fallback)")
+            let variants = LayoutCycle.textSteps(text, mode: .plain, current: LayoutSwitcher.currentLayoutID())
+            guard variants.count > 1 else {
+                rslog("reconvert: text changed, nothing to convert")
+                simKey(keyCode: KC.right, flags: [])
+                moveRight(lastBoundaryCount)
+                scheduleClipboardRestore()
+                return false
+            }
+            setSteps(variants, position: 1, typed: 0)
         }
+        let converted = textOnScreen
         pasteText(converted, pasteboard: pasteboard)
 
         moveRight(lastBoundaryCount)
@@ -961,11 +997,9 @@ final class TextConverter {
     func clearState() {
         lastConvertedCount = 0
         lastBoundaryCount = 0
-        lastOriginal = ""
-        lastConverted = ""
+        setSteps([], position: 0, typed: -1)
         lastWasBuffer = false
         lastClipboardRTL = false
-        lastUndoSwitchesLayout = true
     }
 
     // MARK: - Private
@@ -979,15 +1013,14 @@ final class TextConverter {
     /// мусор. RTL — нет: стрелки двигают каретку визуально (см. convert).
     private func eraseBySelection(count: Int, insert: String) -> Bool {
         guard let app = NSWorkspace.shared.frontmostApplication, AutoSwitchPolicy.isBrowser(app.bundleIdentifier),
-              !TextConverter.containsRTL(insert), !lastOriginalIsRTL else { return false }
+              !TextConverter.containsRTL(insert), !cycleHasRTL else { return false }
         // Chromium строит дерево доступности лениво: поле становится видно не сразу, и первая
         // замена после запуска браузера идёт обычным путём.
         let axApp = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(axApp, 0.25)
         AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         guard frontmostAppHasFocus(), erasingEmptiesField(count), focusInWebContent() else { return false }
-        if let pair = LayoutSwitcher.currentAndOppositeLanguage(),
-           LayoutDetector.isHebrew(pair.current) || LayoutDetector.isHebrew(pair.opposite) { return false }
+        if LayoutSwitcher.ringHasHebrew() { return false }
         rslog("erase: by selection")
         return true
     }
@@ -1006,7 +1039,7 @@ final class TextConverter {
         return !text.isEmpty && text.count <= count && !TextConverter.containsRTL(text)
     }
 
-    private var lastOriginalIsRTL: Bool { TextConverter.containsRTL(lastOriginal) || TextConverter.containsRTL(lastConverted) }
+    private var cycleHasRTL: Bool { steps.contains { TextConverter.containsRTL($0.text) } }
 
     /// Фокус внутри веб-страницы: среди предков есть AXWebArea. Глубина страниц бывает большой.
     private func focusInWebContent() -> Bool {

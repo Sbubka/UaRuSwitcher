@@ -12,6 +12,7 @@ enum KC {
     static let space: UInt16 = 49
     static let backspace: UInt16 = 51
     static let forwardDelete: UInt16 = 117   // Delete вперёд (fn+Backspace)
+    static let home: UInt16 = 115            // Home (на клавиатурах Apple — Fn+←)
     static let left: UInt16 = 123
     static let right: UInt16 = 124
     static let down: UInt16 = 125
